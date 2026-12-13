@@ -1,0 +1,26 @@
+; Example authoritative zone, parsed by src/store/zonefile.ts
+$ORIGIN example.test.
+$TTL 300
+
+@       IN  SOA  ns1.example.test. hostmaster.example.test. (
+                 2026121301 ; serial
+                 3600       ; refresh
+                 600        ; retry
+                 86400      ; expire
+                 300 )      ; minimum
+
+@            IN  NS     ns1.example.test.
+@            IN  A      127.0.0.1
+ns1          IN  A      127.0.0.1
+www          IN  A      127.0.0.1
+www          IN  AAAA   2001:db8::1
+alias        IN  CNAME  www.example.test.
+mail         IN  MX     10 mail.example.test.
+mail         IN  A      127.0.0.2
+text         IN  TXT    "hello from a hand-written dns server"
+_sip._tcp    IN  SRV    10 60 5060 sip.example.test.
+sip          IN  A      127.0.0.3
+sub          IN  NS     ns1.sub.example.test.
+ns1.sub      IN  A      127.0.0.4
+wild         IN  A      127.0.0.5
+*.wild       IN  A      127.0.0.6

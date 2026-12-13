@@ -1,0 +1,6 @@
+{
+  "listen": { "address": "127.0.0.1", "port": 1053 },
+  "ui": { "address": "127.0.0.1", "port": 1054, "enabled": true },
+  "zones": [{ "origin": "example.test", "file": "zones/example.test.zone" }],
+  "logLevel": "info"
+}

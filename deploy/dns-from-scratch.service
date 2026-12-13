@@ -1,0 +1,31 @@
+[Unit]
+Description=DNS from scratch (test DNS server + web UI)
+Documentation=file:/opt/dns-from-scratch/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dns
+Group=dns
+WorkingDirectory=/opt/dns-from-scratch
+# Use an absolute node path: systemd does not source nvm/shell profiles.
+# Check with: command -v node
+ExecStart=/usr/bin/node src/index.ts dns.config.json
+Restart=on-failure
+RestartSec=2
+
+# Basic hardening. The server only needs its own directory and the network.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=true
+
+# To listen on port 53 without running as root, uncomment this line
+# (and change "port": 53 in dns.config.json):
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

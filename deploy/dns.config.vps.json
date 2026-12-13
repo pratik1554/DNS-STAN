@@ -1,0 +1,11 @@
+{
+  "listen": { "address": "0.0.0.0", "port": 1053 },
+  "ui": {
+    "address": "0.0.0.0",
+    "port": 1054,
+    "enabled": true,
+    "allowedHosts": ["203.0.113.10", "dns.example.com"]
+  },
+  "zones": [{ "origin": "example.test", "file": "zones/example.test.zone" }],
+  "logLevel": "info"
+}

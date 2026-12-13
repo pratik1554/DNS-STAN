@@ -1,0 +1,21 @@
+{
+  "name": "dns-from-scratch",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "description": "An authoritative DNS server written from scratch in TypeScript on Node built-ins.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "dev": "node --watch src/index.ts",
+    "test": "node --test test/",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
