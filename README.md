@@ -2,6 +2,16 @@
 
 An authoritative DNS server written from scratch in TypeScript on Node.js built-ins. No DNS library is used for the wire format: the header, names (including compression), questions, resource records and EDNS OPT pseudo-records are all encoded and decoded by hand in `src/dns/`.
 
+## Screenshots
+
+The web UI (port `1054`): type a name, pick a record type, and see exactly what the server answers.
+
+![DNS Playground UI: status cards, query form (domain, type, transport) and preset query chips](docs/ui-overview.jpg)
+
+An MX lookup for `mail.example.test` — the answer, its EDNS extra record, recent lookups, and the searchable zone browser:
+
+![MX answer for mail.example.test (NOERROR, priority 10) with recent lookups and the zone record table](docs/ui-mx-answer.jpg)
+
 ## Features
 
 - **UDP and TCP** on the same address/port (TCP with two-byte length framing).
