@@ -1,7 +1,7 @@
 import { randomInt } from 'node:crypto';
 import dgram from 'node:dgram';
 import net from 'node:net';
-import { RR_TYPE } from '../dns/constants.ts';
+import { LIMITS, RR_TYPE } from '../dns/constants.ts';
 import { encodeQuery, parseQuery, readHeader, readQuestion, readRecord } from '../dns/message.ts';
 import { normalizeName } from '../dns/name.ts';
 import { Reader } from '../dns/reader.ts';
@@ -36,7 +36,7 @@ export class Forwarder {
     this.timeoutMs = options.timeoutMs ?? 2000;
   }
 
-  async forward(query: Buffer): Promise<Buffer | null> {
+  async forward(query: Buffer, udpLimit?: number): Promise<Buffer | null> {
     let parsed;
     try {
       parsed = parseQuery(query);
@@ -45,12 +45,11 @@ export class Forwarder {
     }
 
     const id = randomInt(0, 0x10000);
-    const payloadSize = parsed.opt?.payloadSize ?? 1232;
     const upstreamQuery = encodeQuery(parsed.question.name, parsed.question.type, {
       id,
       rd: true,
       cls: parsed.question.cls,
-      opt: { payloadSize },
+      opt: { payloadSize: udpLimit ?? LIMITS.OUR_UDP },
     });
 
     for (const upstream of this.upstreams) {
@@ -60,7 +59,8 @@ export class Forwarder {
         continue;
       }
 
-      if (readHeader(new Reader(response)).tc) {
+      // Pass truncation on to a UDP client. A TCP client can accept the full answer.
+      if (udpLimit === undefined && readHeader(new Reader(response)).tc) {
         const tcpResponse = await this.queryTcp(upstream.address, port, upstreamQuery);
         if (
           tcpResponse &&

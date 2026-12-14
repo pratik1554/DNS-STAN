@@ -35,6 +35,7 @@ export function startTcpServer(
 
       let buffer = Buffer.alloc(0);
       let processing = false;
+      let waitingForDrain = false;
 
       const hasCompleteMessage = (): boolean =>
         buffer.length >= 2 &&
@@ -42,19 +43,22 @@ export function startTcpServer(
         buffer.length >= 2 + buffer.readUInt16BE(0);
 
       const drain = async (): Promise<void> => {
-        if (processing) return;
+        if (processing || waitingForDrain || socket.destroyed) return;
         processing = true;
         try {
-          while (hasCompleteMessage()) {
+          while (!waitingForDrain && !socket.destroyed && hasCompleteMessage()) {
             const length = buffer.readUInt16BE(0);
             const message = buffer.subarray(2, 2 + length);
             buffer = buffer.subarray(2 + length);
-            const response = await handler.handle(message, 'tcp');
+            const response = await handler.handle(message, 'tcp', socket.remoteAddress);
             if (response && !socket.destroyed) {
               const framed = Buffer.alloc(2 + response.length);
               framed.writeUInt16BE(response.length, 0);
               response.copy(framed, 2);
-              socket.write(framed);
+              if (!socket.write(framed)) {
+                waitingForDrain = true;
+                socket.pause();
+              }
             }
           }
           if (buffer.length >= 2 && buffer.readUInt16BE(0) === 0) {
@@ -69,7 +73,7 @@ export function startTcpServer(
           processing = false;
           // Only re-enter when a *complete* message is already buffered.
           // Re-draining an incomplete fragment here recursed without bound.
-          if (hasCompleteMessage() && !socket.destroyed) void drain();
+          if (!waitingForDrain && hasCompleteMessage() && !socket.destroyed) void drain();
         }
       };
 
@@ -80,6 +84,12 @@ export function startTcpServer(
           socket.destroy();
           return;
         }
+        void drain();
+      });
+      socket.on('drain', () => {
+        if (!waitingForDrain || socket.destroyed) return;
+        waitingForDrain = false;
+        socket.resume();
         void drain();
       });
       socket.on('error', () => socket.destroy());

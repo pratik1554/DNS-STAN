@@ -1,3 +1,4 @@
+import { BlockList, isIP } from 'node:net';
 import { LIMITS, QCLASS, RCODE, RR_TYPE } from '../dns/constants.ts';
 import { DnsError, DropQuery } from '../dns/errors.ts';
 import { encodeResponse, parseQuery, type ParsedQuery } from '../dns/message.ts';
@@ -13,6 +14,7 @@ export interface HandlerOptions {
   logger: Logger;
   forwarder?: Forwarder;
   recursionAvailable?: boolean;
+  recursionAllowedClients?: string[];
 }
 
 export type Transport = 'udp' | 'tcp';
@@ -22,12 +24,20 @@ export class DnsHandler {
   logger: Logger;
   forwarder: Forwarder | null;
   recursionAvailable: boolean;
+  private readonly recursionClients = new BlockList();
 
   constructor(options: HandlerOptions) {
     this.zones = options.zones;
     this.logger = options.logger;
     this.forwarder = options.forwarder ?? null;
     this.recursionAvailable = options.recursionAvailable ?? this.forwarder !== null;
+    this.recursionClients.addSubnet('127.0.0.0', 8);
+    this.recursionClients.addAddress('::1', 'ipv6');
+    for (const address of options.recursionAllowedClients ?? []) {
+      const family = isIP(address);
+      if (family === 0) throw new Error(`Invalid recursion client IP address: ${address}`);
+      this.recursionClients.addAddress(address, family === 6 ? 'ipv6' : 'ipv4');
+    }
   }
 
   /** Longest matching origin wins (supports nested zones). */
@@ -40,8 +50,13 @@ export class DnsHandler {
     return best;
   }
 
-  async handle(query: Buffer, transport: Transport): Promise<Buffer | null> {
+  async handle(query: Buffer, transport: Transport, clientAddress?: string): Promise<Buffer | null> {
     const started = Date.now();
+    const ra =
+      this.recursionAvailable &&
+      this.forwarder !== null &&
+      clientAddress !== undefined &&
+      this.recursionClients.check(clientAddress, isIP(clientAddress) === 6 ? 'ipv6' : 'ipv4');
     let parsed: ParsedQuery;
 
     try {
@@ -57,6 +72,7 @@ export class DnsHandler {
           opcode: (flags >> 11) & 0xf,
           aa: false,
           rd: ((flags >> 8) & 1) === 1,
+          ra,
           rcode: error.rcode,
           question: null,
         });
@@ -69,6 +85,14 @@ export class DnsHandler {
       transport === 'udp'
         ? Math.min(Math.max(opt?.payloadSize ?? LIMITS.DEFAULT_UDP, LIMITS.DEFAULT_UDP), LIMITS.OUR_UDP)
         : LIMITS.MAX_MESSAGE;
+    const responseFields = {
+      id: header.id,
+      opcode: header.opcode,
+      rd: header.rd,
+      ra,
+      question,
+      opt: opt ? { payloadSize: LIMITS.OUR_UDP } : null,
+    };
 
     const respond = (
       rcode: number,
@@ -79,20 +103,12 @@ export class DnsHandler {
     ): Buffer =>
       encodeWithLimit(
         {
-          id: header.id,
-          opcode: header.opcode,
+          ...responseFields,
           aa,
-          tc: false,
-          rd: header.rd,
-          ra: this.recursionAvailable,
           rcode,
-          question,
           answers,
           authorities,
           additionals: additional,
-          opt: opt
-            ? { payloadSize: LIMITS.OUR_UDP, version: 0, doFlag: false, options: Buffer.alloc(0) }
-            : null,
         },
         limit,
       );
@@ -113,9 +129,11 @@ export class DnsHandler {
       const zone = this.findZone(qname);
 
       if (!zone) {
-        if (!this.forwarder) return respond(RCODE.REFUSED, false);
-        const forwarded = await this.forwarder.forward(query);
-        return forwarded ?? respond(RCODE.SERVFAIL, false);
+        if (!header.rd || !ra || !this.forwarder) return respond(RCODE.REFUSED, false);
+        const forwarded = await this.forwarder.forward(query, transport === 'udp' ? limit : undefined);
+        if (!forwarded) return respond(RCODE.SERVFAIL, false);
+        if (forwarded.length > limit) return encodeResponse({ ...responseFields, aa: false, tc: true });
+        return forwarded;
       }
 
       const result = lookup(zone, qname, question.type);
@@ -135,7 +153,7 @@ export class DnsHandler {
           opcode: header.opcode,
           aa: false,
           rd: header.rd,
-          ra: this.recursionAvailable,
+          ra,
           rcode: RCODE.SERVFAIL,
           question: null,
         });

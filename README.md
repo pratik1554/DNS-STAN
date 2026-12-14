@@ -55,11 +55,14 @@ Open the web UI at <http://127.0.0.1:1054> to query the server interactively and
   "ui": { "address": "127.0.0.1", "port": 1054, "enabled": true, "allowedHosts": [] },
   "zones": [{ "origin": "example.test", "file": "zones/example.test.zone" }],
   "upstreams": [{ "address": "1.1.1.1", "port": 53 }],
+  "recursionAllowedClients": [],
   "logLevel": "info"
 }
 ```
 
-All fields are optional. Without `upstreams`, out-of-zone queries are answered `REFUSED`; with them, they are forwarded (UDP, retried over TCP on truncation) and the response is relayed with the client's original ID.
+All fields are optional. An out-of-zone query is forwarded only when `upstreams` are configured, the client requests recursion (`RD=1`), and its source address is allowed. Loopback clients are allowed by default. Use `recursionAllowedClients` to add exact IP addresses for trusted clients on a private network. Other clients receive `REFUSED` for out-of-zone queries and can still query local zones.
+
+The forwarder queries the upstream over UDP first. A truncated reply tells a UDP client to retry over TCP. For a TCP client, the forwarder can retry the upstream over TCP to return the full answer. Replies use the client's original transaction ID.
 
 The UI only accepts loopback `Host` names (`127.0.0.1`, `localhost`, `::1`) plus its own bind address. If you expose it on a LAN address or all interfaces (`0.0.0.0`), add the exact name clients use to `ui.allowedHosts` — this is what blocks DNS-rebinding attacks that would otherwise let a malicious website drive your local resolver.
 
@@ -77,33 +80,36 @@ sudo cp -r . /opt/dns-from-scratch
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin dns
 sudo chown -R dns:dns /opt/dns-from-scratch
 
-# 3. Configure: edit the IP/domain in allowedHosts, then install the unit
+# 3. Use the VPS example config and install the unit
 cd /opt/dns-from-scratch
-cp deploy/dns.config.vps.json dns.config.json   # edit allowedHosts if your IP/domain changes
+cp deploy/dns.config.vps.json dns.config.json
 sudo cp deploy/dns-from-scratch.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now dns-from-scratch
 journalctl -u dns-from-scratch -f
 ```
 
-Open the firewall for DNS (and the UI, since this test setup exposes it):
+Open the firewall for DNS:
 
 ```bash
 sudo ufw allow 1053/udp
 sudo ufw allow 1053/tcp
-sudo ufw allow 1054/tcp
 ```
 
-Then:
+Check DNS from your machine with `dig @YOUR_VPS_IP -p 1053 www.example.test A`.
 
-- UI: `http://YOUR_VPS_IP:1054` (the IP/domain must be in `ui.allowedHosts`, otherwise you get 403 by design)
-- DNS: `dig @YOUR_VPS_IP -p 1053 www.example.test A` from your machine
+The UI has no login and listens on the VPS loopback address. Use an SSH tunnel from your machine to access it:
+
+```bash
+ssh -N -L 127.0.0.1:1054:127.0.0.1:1054 YOUR_USER@YOUR_VPS_IP
+```
+
+Keep the tunnel open and visit <http://127.0.0.1:1054> in your browser. If you installed an older example config, set `ui.address` to `127.0.0.1`, remove any public firewall rule for port 1054, and restart the service.
 
 Notes for this test deployment:
 
-- **The UI has no login.** Anyone who can reach port 1054 can drive your resolver. Prefer `sudo ufw allow 1054/tcp from YOUR_HOME_IP` over opening it to the world, and close it again when testing is done.
 - **Use port 53 instead of 1053** if you want standard DNS behavior: set `"port": 53` and uncomment `AmbientCapabilities=CAP_NET_BIND_SERVICE` in the unit (then `ufw allow 53`).
-- **Do not enable `upstreams` while the DNS port is public** unless you have restricted it with a firewall; otherwise the VPS becomes an open recursive resolver that can be abused for DNS amplification. Without upstreams, out-of-zone queries are simply `REFUSED`.
+- **Leave `upstreams` unset on public authoritative deployments.** If you use forwarding on a private network, restrict access at the network boundary as well as with `recursionAllowedClients`. A source IP allowlist relies on the network blocking spoofed traffic.
 - Zone files keep hot-reloading on Linux (`fs.watch`/inotify); no restart needed after edits.
 
 ## Zone files
@@ -161,12 +167,13 @@ Hardening that is built in and covered by tests:
 - **CSRF / cross-origin**: query POSTs require `application/json` (no form-style simple requests) and an `Origin`, when present, must match the request `Host`.
 - **XSS**: the page has a per-response nonce-based CSP (`default-src 'none'`, no inline handlers), and every dynamic value is HTML-escaped before insertion.
 - **Bounded HTTP input**: request bodies are capped at 16 KiB (413), JSON errors are 400s, and there is no CORS preflight surface.
-- **Bounded DNS input**: the parser is fully bounds-checked with compression-pointer and name-length limits; 40k fuzzed packets must never crash it. Responses are capped at the EDNS payload size (1232 bytes), so ANY queries have low amplification factors.
-- **TCP abuse**: at most 64 concurrent connections, a 10 s idle timeout, a 30 s absolute lifetime (slowloris), and a 128 KiB receive-buffer cap.
+- **Bounded DNS input**: the parser checks buffer bounds, compression pointers, and name lengths. The test suite includes 40,000 fuzzed packets.
+- **UDP traffic**: authoritative and forwarded replies respect the client's payload limit, capped at 1232 bytes. The server admits up to 100 queries per second per source address (burst of 200) and 1,000 per second overall (burst of 2,000), with at most 256 queries in flight. It drops excess datagrams.
+- **TCP traffic**: at most 64 concurrent connections, a 10 s idle timeout, a 30 s absolute lifetime, and a 128 KiB receive buffer cap. A connection pauses until queued responses drain when the socket applies backpressure.
 - **Spoofed upstream answers**: the forwarder uses a per-query random ID, a connected UDP socket (OS drops packets from other sources), and validates ID, QR, question name, type, and class before accepting a reply.
 - **Information exposure**: AXFR/IXFR are refused, CHAOS class queries are refused, and the UI history is capped at 50 entries in memory.
 
-Limits worth knowing: no DNSSEC, no TSIG, no rate limiting (UDP DNS can be spoofed/reflected — deploy behind BCP38-compliant networking if exposed publicly), and the UI is a local debugging tool rather than a multi-user service.
+The server does not support DNSSEC or TSIG. Public UDP DNS still relies on source address filtering at the network boundary to reduce reflection risk. The UI is designed for local debugging.
 
 ## Limitations / next steps
 

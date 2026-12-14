@@ -19,6 +19,7 @@ interface Config {
   ui?: { address?: string; port?: number; enabled?: boolean; allowedHosts?: string[] };
   zones?: ConfigZone[];
   upstreams?: Upstream[];
+  recursionAllowedClients?: string[];
   logLevel?: LogLevel;
 }
 
@@ -41,7 +42,12 @@ const forwarder =
   config.upstreams && config.upstreams.length > 0
     ? new Forwarder({ upstreams: config.upstreams, logger })
     : undefined;
-const handler = new DnsHandler({ zones, logger, forwarder });
+const handler = new DnsHandler({
+  zones,
+  logger,
+  forwarder,
+  recursionAllowedClients: config.recursionAllowedClients,
+});
 
 const udpServer = await startUdpServer(handler, listen, logger);
 const tcpServer = await startTcpServer(handler, listen, logger);

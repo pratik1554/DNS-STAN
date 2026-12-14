@@ -90,6 +90,38 @@ test('two queries pipelined on one TCP connection both answer', async () => {
   assert.equal(readHeader(new Reader(responses[1])).ancount, 2); // CNAME + A
 });
 
+test('TCP pauses processing on backpressure and resumes on drain', async (t) => {
+  let writes = 0;
+  let pausedBeforeDrain = false;
+  let writesBeforeDrain = 0;
+  server.prependOnceListener('connection', (peer) => {
+    const write = peer.write.bind(peer);
+    t.mock.method(peer, 'write', (data: Buffer) => {
+      writes += 1;
+      const accepted = write(data);
+      if (writes > 1) return accepted;
+      setImmediate(() => {
+        pausedBeforeDrain = peer.isPaused();
+        writesBeforeDrain = writes;
+        peer.emit('drain');
+      });
+      return false;
+    });
+  });
+
+  const socket = net.connect(port, '127.0.0.1');
+  const responsesPromise = collectResponses(socket, 2);
+  const query = frame(encodeQuery('www.example.test', RR_TYPE.A));
+  socket.write(Buffer.concat([query, query]));
+  try {
+    assert.equal((await responsesPromise).length, 2);
+    assert.equal(pausedBeforeDrain, true);
+    assert.equal(writesBeforeDrain, 1);
+  } finally {
+    socket.destroy();
+  }
+});
+
 test('a slow consumer cannot grow the TCP buffer past the cap', async () => {
   // A deliberately slow handler keeps the first frame in flight while more
   // data arrives, which is the condition the buffer cap defends against.

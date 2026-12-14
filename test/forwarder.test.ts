@@ -5,12 +5,13 @@ import { DnsHandler } from '../src/server/handler.ts';
 import { startUdpServer } from '../src/server/udp.ts';
 import { loadZone } from '../src/store/loader.ts';
 import { Forwarder } from '../src/resolver/forwarder.ts';
-import { encodeQuery, readHeader, readQuestion, readRecord } from '../src/dns/message.ts';
+import { encodeQuery, encodeResponse, readHeader, readQuestion, readRecord } from '../src/dns/message.ts';
 import { Reader } from '../src/dns/reader.ts';
 import { createLogger } from '../src/util/log.ts';
-import { RCODE, RR_TYPE } from '../src/dns/constants.ts';
+import { LIMITS, QCLASS, RCODE, RR_TYPE } from '../src/dns/constants.ts';
 
 const logger = createLogger('error');
+const loopback = '127.0.0.1';
 
 let upstream: dgram.Socket;
 let upstreamPort: number;
@@ -39,7 +40,8 @@ after(() => {
 });
 
 test('out-of-zone names are forwarded and the client ID is restored', async () => {
-  const response = await client.handle(encodeQuery('www.example.test', RR_TYPE.A, { id: 0x4242 }), 'udp');
+  const query = encodeQuery('www.example.test', RR_TYPE.A, { id: 0x4242 });
+  const response = await client.handle(query, 'udp', loopback);
   assert.ok(response);
   const r = new Reader(response);
   const header = readHeader(r);
@@ -52,8 +54,100 @@ test('out-of-zone names are forwarded and the client ID is restored', async () =
   assert.equal(answer.rdata.toString('hex'), '7f000001');
 });
 
+test('out-of-zone queries without RD are refused even when forwarding is available', async () => {
+  const query = encodeQuery('www.example.test', RR_TYPE.A, { rd: false });
+
+  for (const transport of ['udp', 'tcp'] as const) {
+    const response = await client.handle(query, transport, loopback);
+    assert.ok(response);
+    const header = readHeader(new Reader(response));
+    assert.equal(header.rcode, RCODE.REFUSED);
+    assert.equal(header.rd, false);
+    assert.equal(header.ra, true);
+    assert.equal(header.ancount, 0);
+  }
+});
+
+test('in-zone queries without RD still receive authoritative answers', async () => {
+  assert.ok(client.forwarder);
+  const authoritativeClient = new DnsHandler({
+    zones: [loadZone('example.test', 'zones/example.test.zone')],
+    logger,
+    forwarder: client.forwarder,
+  });
+
+  const query = encodeQuery('www.example.test', RR_TYPE.A, { rd: false });
+  const response = await authoritativeClient.handle(query, 'udp');
+  assert.ok(response);
+  const header = readHeader(new Reader(response));
+  assert.equal(header.rcode, RCODE.NOERROR);
+  assert.equal(header.aa, true);
+  assert.equal(header.rd, false);
+  assert.equal(header.ancount, 1);
+});
+
+test('recursion is refused for unknown clients and available to explicitly trusted clients', async () => {
+  const query = encodeQuery('www.example.test', RR_TYPE.A);
+  const trustedAddress = '192.0.2.42';
+  assert.ok(client.forwarder);
+  const server = new DnsHandler({
+    zones: [],
+    logger,
+    forwarder: client.forwarder,
+    recursionAllowedClients: [trustedAddress],
+  });
+
+  for (const transport of ['udp', 'tcp'] as const) {
+    for (const address of [undefined, '192.0.2.43']) {
+      const response = await server.handle(query, transport, address);
+      assert.ok(response);
+      const header = readHeader(new Reader(response));
+      assert.equal(header.rcode, RCODE.REFUSED);
+      assert.equal(header.ra, false);
+    }
+
+    const response = await server.handle(query, transport, trustedAddress);
+    assert.ok(response);
+    const header = readHeader(new Reader(response));
+    assert.equal(header.rcode, RCODE.NOERROR);
+    assert.equal(header.ra, true);
+  }
+});
+
+test('forwarded answers use a bounded UDP reply and remain available over TCP', async (t) => {
+  const name = 'txt.example.test';
+  const full = encodeResponse({
+    id: 0x1234,
+    aa: false,
+    rd: true,
+    ra: true,
+    question: { name, type: RR_TYPE.TXT, cls: QCLASS.IN },
+    answers: [{ name, ttl: 60, data: { kind: 'TXT', strings: Array(6).fill('x'.repeat(240)) } }],
+  });
+  assert.ok(full.length > LIMITS.OUR_UDP);
+  const upstream = new Forwarder({ upstreams: [], logger });
+  const stub = t.mock.method(upstream, 'forward', async () => full);
+  const server = new DnsHandler({ zones: [], logger, forwarder: upstream });
+
+  for (const payloadSize of [undefined, 600, 4096]) {
+    const query = encodeQuery(name, RR_TYPE.TXT, { opt: payloadSize ? { payloadSize } : undefined });
+    const limit = Math.min(payloadSize ?? LIMITS.DEFAULT_UDP, LIMITS.OUR_UDP);
+    const udp = await server.handle(query, 'udp', loopback);
+    assert.ok(udp && udp.length <= limit);
+    const header = readHeader(new Reader(udp));
+    assert.equal(header.tc, true);
+    assert.equal(header.ancount, 0);
+    assert.equal(header.arcount, payloadSize ? 1 : 0);
+    assert.equal(stub.mock.calls.at(-1)?.arguments[1], limit);
+  }
+
+  const tcp = await server.handle(encodeQuery(name, RR_TYPE.TXT), 'tcp', loopback);
+  assert.deepEqual(tcp, full);
+  assert.equal(stub.mock.calls.at(-1)?.arguments[1], undefined);
+});
+
 test('forwarded NXDOMAIN keeps the rcode and authority', async () => {
-  const response = await client.handle(encodeQuery('missing.example.test', RR_TYPE.A), 'udp');
+  const response = await client.handle(encodeQuery('missing.example.test', RR_TYPE.A), 'udp', loopback);
   assert.ok(response);
   const header = readHeader(new Reader(response));
   assert.equal(header.rcode, RCODE.NXDOMAIN);
@@ -64,6 +158,7 @@ test('forwarded EDNS responses keep OPT when the client sent OPT', async () => {
   const response = await client.handle(
     encodeQuery('www.example.test', RR_TYPE.A, { opt: { payloadSize: 1232 } }),
     'udp',
+    loopback,
   );
   assert.ok(response);
   assert.equal(readHeader(new Reader(response)).arcount, 1);
@@ -76,7 +171,7 @@ test('no answer from upstream becomes SERVFAIL', async () => {
     timeoutMs: 200,
   });
   const deadClient = new DnsHandler({ zones: [], logger, forwarder: deadForwarder });
-  const response = await deadClient.handle(encodeQuery('www.example.test', RR_TYPE.A), 'udp');
+  const response = await deadClient.handle(encodeQuery('www.example.test', RR_TYPE.A), 'udp', loopback);
   assert.ok(response);
   assert.equal(readHeader(new Reader(response)).rcode, RCODE.SERVFAIL);
 });
