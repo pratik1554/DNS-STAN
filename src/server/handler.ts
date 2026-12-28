@@ -1,3 +1,4 @@
+import { Metrics } from './metrics.ts';
 import { BlockList, isIP } from 'node:net';
 import { LIMITS, QCLASS, RCODE, RR_TYPE } from '../dns/constants.ts';
 import { DnsError, DropQuery } from '../dns/errors.ts';
@@ -24,6 +25,7 @@ export class DnsHandler {
   logger: Logger;
   forwarder: Forwarder | null;
   recursionAvailable: boolean;
+  readonly metrics = new Metrics();
   private readonly recursionClients = new BlockList();
 
   constructor(options: HandlerOptions) {
@@ -51,6 +53,13 @@ export class DnsHandler {
   }
 
   async handle(query: Buffer, transport: Transport, clientAddress?: string): Promise<Buffer | null> {
+    const start = performance.now();
+    const response = await this.resolveQuery(query, transport, clientAddress);
+    this.metrics.observe(transport, response, (performance.now() - start) / 1000);
+    return response;
+  }
+
+  private async resolveQuery(query: Buffer, transport: Transport, clientAddress?: string): Promise<Buffer | null> {
     const started = Date.now();
     const ra =
       this.recursionAvailable &&

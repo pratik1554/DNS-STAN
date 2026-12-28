@@ -11,8 +11,10 @@ export interface LookupResult {
   additional: ZoneRecord[];
 }
 
-function negative(zone: Zone, rcode: number): LookupResult {
-  return { rcode, aa: true, answers: [], authority: [zone.soa], additional: [] };
+function negative(zone: Zone, rcode: number, answers: ZoneRecord[] = []): LookupResult {
+  const soa = zone.soa;
+  const ttl = soa.data.kind === 'SOA' ? Math.min(soa.ttl, soa.data.minimum) : soa.ttl;
+  return { rcode, aa: true, answers, authority: [{ ...soa, ttl }], additional: [] };
 }
 
 function referral(zone: Zone, delegation: string): LookupResult {
@@ -86,8 +88,8 @@ export function lookup(zone: Zone, qnameRaw: string, qtype: number): LookupResul
       depth += 1;
 
       if (!isSubdomain(target, zone.origin)) {
-        // Without a forwarder an authoritative-only server cannot finish the chain.
-        return { rcode: RCODE.SERVFAIL, aa: true, answers, authority: [], additional: [] };
+        // Return the authoritative alias and let the resolver follow it.
+        return { rcode: RCODE.NOERROR, aa: true, answers, authority: [], additional: [] };
       }
 
       const targetDelegation = zone.findDelegation(target);
@@ -98,10 +100,10 @@ export function lookup(zone: Zone, qnameRaw: string, qtype: number): LookupResul
 
       const next = resolveNode(zone, target);
       if (next === null) {
-        return { rcode: RCODE.NXDOMAIN, aa: true, answers, authority: [zone.soa], additional: [] };
+        return negative(zone, RCODE.NXDOMAIN, answers);
       }
       if (next === 'ENT') {
-        return { rcode: RCODE.NOERROR, aa: true, answers, authority: [zone.soa], additional: [] };
+        return negative(zone, RCODE.NOERROR, answers);
       }
       records = next;
       owner = target;
@@ -118,6 +120,6 @@ export function lookup(zone: Zone, qnameRaw: string, qtype: number): LookupResul
     }
 
     // NODATA: the name exists, the type does not.
-    return { rcode: RCODE.NOERROR, aa: true, answers, authority: [zone.soa], additional: [] };
+    return negative(zone, RCODE.NOERROR, answers);
   }
 }

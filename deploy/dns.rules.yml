@@ -1,0 +1,15 @@
+groups:
+  - name: dns-stan
+    rules:
+      - alert: DnsStanScrapeFailed
+        expr: up{job="dns-stan"} == 0
+        for: 2m
+        annotations:
+          summary: DNS-STAN metrics have been unreachable for two minutes
+      - alert: DnsStanHighServfail
+        expr: |
+          sum by (instance) (rate(dns_responses_total{job="dns-stan",rcode="2"}[5m]))
+          / sum by (instance) (rate(dns_queries_total{job="dns-stan"}[5m])) > 0.05
+        for: 5m
+        annotations:
+          summary: More than 5% of DNS queries return SERVFAIL

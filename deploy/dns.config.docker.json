@@ -1,0 +1,7 @@
+{
+  "listen": { "address": "0.0.0.0", "port": 1053 },
+  "ui": { "enabled": false },
+  "metrics": { "enabled": true, "address": "0.0.0.0", "port": 9100 },
+  "zones": [{ "origin": "example.test", "file": "zones/example.test.zone" }],
+  "logLevel": "info"
+}

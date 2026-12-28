@@ -1,0 +1,46 @@
+{
+  "node": "v26.14.0",
+  "platform": "win32",
+  "arch": "x64",
+  "cpu": "Intel(R) Core(TM) i5-9300H CPU @ 2.40GHz",
+  "iterations": 20000,
+  "warmup": 2000,
+  "results": [
+    {
+      "name": "www.example.test",
+      "path": "local",
+      "qps": 8395,
+      "p50_us": 102.6,
+      "p95_us": 240,
+      "p99_us": 548.5,
+      "rss_MiB": 111.6
+    },
+    {
+      "name": "alias.example.test",
+      "path": "local",
+      "qps": 11645,
+      "p50_us": 56.7,
+      "p95_us": 174.9,
+      "p99_us": 348.8,
+      "rss_MiB": 108.1
+    },
+    {
+      "name": "missing.example.test",
+      "path": "local",
+      "qps": 20108,
+      "p50_us": 31.5,
+      "p95_us": 106.4,
+      "p99_us": 237,
+      "rss_MiB": 112.9
+    },
+    {
+      "name": "www.example.test",
+      "path": "cached",
+      "qps": 67737,
+      "p50_us": 9.6,
+      "p95_us": 24.4,
+      "p99_us": 61.5,
+      "rss_MiB": 112.4
+    }
+  ]
+}

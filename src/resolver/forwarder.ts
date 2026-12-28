@@ -1,3 +1,4 @@
+import { ResponseCache } from './cache.ts';
 import { randomInt } from 'node:crypto';
 import dgram from 'node:dgram';
 import net from 'node:net';
@@ -16,6 +17,7 @@ export interface ForwarderOptions {
   upstreams: Upstream[];
   logger: Logger;
   timeoutMs?: number;
+  cacheEntries?: number;
 }
 
 /**
@@ -29,8 +31,10 @@ export class Forwarder {
   upstreams: Upstream[];
   logger: Logger;
   timeoutMs: number;
+  readonly cache: ResponseCache;
 
   constructor(options: ForwarderOptions) {
+    this.cache = new ResponseCache(options.cacheEntries);
     this.upstreams = options.upstreams;
     this.logger = options.logger;
     this.timeoutMs = options.timeoutMs ?? 2000;
@@ -43,6 +47,13 @@ export class Forwarder {
     } catch {
       return null;
     }
+
+    // Include transport budget and all client bytes except the transaction ID.
+    const key = query.length <= 512 && !parsed.opt?.options.length
+      ? String(udpLimit ?? 'tcp') + '/' + query.toString('base64', 2)
+      : null;
+    const hit = key && this.cache.get(key, parsed.header.id);
+    if (hit) return parsed.opt ? hit : stripOpt(hit);
 
     const id = randomInt(0, 0x10000);
     const upstreamQuery = encodeQuery(parsed.question.name, parsed.question.type, {
@@ -78,11 +89,8 @@ export class Forwarder {
       flags = (flags & ~0x0100) | (parsed.header.rd ? 0x0100 : 0) | 0x0080;
       out.writeUInt16BE(flags, 2);
 
-      if (!parsed.opt) {
-        const stripped = stripOpt(out);
-        return stripped;
-      }
-      return out;
+      if (key && out.length <= (udpLimit ?? LIMITS.MAX_MESSAGE)) this.cache.put(key, out);
+      return parsed.opt ? out : stripOpt(out);
     }
 
     return null;
@@ -177,7 +185,10 @@ function stripOpt(message: Buffer): Buffer {
     for (let i = 0; i < header.arcount; i++) {
       const start = r.pos;
       const record = readRecord(r);
-      if (record.type === RR_TYPE.OPT && optStart === -1) optStart = start;
+      if (record.type === RR_TYPE.OPT) {
+        if (i !== header.arcount - 1) return message;
+        optStart = start;
+      }
     }
     if (optStart === -1 || r.pos !== message.length) return message;
     const out = Buffer.from(message.subarray(0, optStart));

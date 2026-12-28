@@ -175,3 +175,23 @@ test('no answer from upstream becomes SERVFAIL', async () => {
   assert.ok(response);
   assert.equal(readHeader(new Reader(response)).rcode, RCODE.SERVFAIL);
 });
+
+test('warm cache restores IDs, isolates EDNS and transport, and respects recursion access', async () => {
+  const forwarder = new Forwarder({ upstreams: [{ address: loopback, port: upstreamPort }], logger });
+  const handler = new DnsHandler({ zones: [], logger, forwarder });
+  const query = encodeQuery('www.example.test', RR_TYPE.A);
+  await handler.handle(query, 'udp', loopback);
+  query.writeUInt16BE(999);
+  const hit = await handler.handle(query, 'udp', loopback);
+  assert.ok(hit);
+  assert.equal(hit.readUInt16BE(), 999);
+  assert.equal(readHeader(new Reader(hit)).arcount, 0);
+  const denied = await handler.handle(query, 'udp', '192.0.2.1');
+  assert.equal(readHeader(new Reader(denied!)).rcode, RCODE.REFUSED);
+  await handler.handle(query, 'tcp', loopback);
+  const edns = encodeQuery('www.example.test', RR_TYPE.A, { opt: { payloadSize: 512 } });
+  const response = await handler.handle(edns, 'udp', loopback);
+  assert.equal(readHeader(new Reader(response!)).arcount, 1);
+  assert.equal(forwarder.cache.misses, 3);
+  assert.equal(forwarder.cache.hits, 1);
+});

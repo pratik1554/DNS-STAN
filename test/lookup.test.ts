@@ -147,3 +147,20 @@ test('records outside the origin are rejected', () => {
     /outside zone/,
   );
 });
+
+test('negative TTL is capped for NXDOMAIN, NODATA and dangling aliases without changing the apex', () => {
+  for (const name of ['missing', 'www', 'dangling']) {
+    assert.equal(lookup(zone, name + '.example.test', RR_TYPE.MX).authority[0].ttl, 60);
+  }
+  assert.equal(lookup(zone, 'example.test', RR_TYPE.SOA).answers[0].ttl, 300);
+  const short = new Zone({ origin: 'example.test', records: [{ ...soa, ttl: 10 }] });
+  assert.equal(lookup(short, 'absent.example.test', RR_TYPE.A).authority[0].ttl, 10);
+});
+
+test('an external alias returns the authoritative CNAME without a server error', () => {
+  const alias: ZoneRecord = { name: 'x.example.test', ttl: 60, data: { kind: 'CNAME', target: 'other.test' } };
+  const result = lookup(new Zone({ origin: 'example.test', records: [soa, alias] }), alias.name, RR_TYPE.A);
+  assert.equal(result.rcode, RCODE.NOERROR);
+  assert.equal(result.aa, true);
+  assert.deepEqual(result.answers, [alias]);
+});

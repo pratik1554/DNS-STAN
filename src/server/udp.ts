@@ -69,7 +69,10 @@ export function startUdpServer(
     });
 
     socket.on('message', (message, remote) => {
-      if (inFlight >= MAX_IN_FLIGHT || !rateLimiter.allow(remote.address)) return;
+      if (inFlight >= MAX_IN_FLIGHT || !rateLimiter.allow(remote.address)) {
+        handler.metrics.udpRejected++;
+        return;
+      }
       inFlight += 1;
       void handler
         .handle(message, 'udp', remote.address)

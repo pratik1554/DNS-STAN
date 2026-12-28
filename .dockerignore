@@ -1,0 +1,7 @@
+*
+!package.json
+!src/
+!zones/
+!deploy/
+deploy/*
+!deploy/dns.config.docker.json

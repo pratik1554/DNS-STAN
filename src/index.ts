@@ -1,3 +1,4 @@
+import { startMetricsServer } from './server/metrics.ts';
 import { existsSync, readFileSync, watch } from 'node:fs';
 import { resolve } from 'node:path';
 import { Forwarder, type Upstream } from './resolver/forwarder.ts';
@@ -19,6 +20,8 @@ interface Config {
   ui?: { address?: string; port?: number; enabled?: boolean; allowedHosts?: string[] };
   zones?: ConfigZone[];
   upstreams?: Upstream[];
+  cacheEntries?: number;
+  metrics?: { address?: string; port?: number; enabled?: boolean };
   recursionAllowedClients?: string[];
   logLevel?: LogLevel;
 }
@@ -40,7 +43,7 @@ const logger = createLogger(config.logLevel ?? 'info');
 let zones: Zone[] = zoneConfigs.map((zone) => loadZone(zone.origin, zone.file));
 const forwarder =
   config.upstreams && config.upstreams.length > 0
-    ? new Forwarder({ upstreams: config.upstreams, logger })
+    ? new Forwarder({ upstreams: config.upstreams, cacheEntries: config.cacheEntries, logger })
     : undefined;
 const handler = new DnsHandler({
   zones,
@@ -73,6 +76,11 @@ if (uiServer) {
   logger.info('dns ui listening', { address: ui.address, port: ui.port, url: `http://${ui.address}:${ui.port}` });
 }
 
+const metricsServer = config.metrics?.enabled
+  ? await startMetricsServer(handler, config.metrics.address ?? '127.0.0.1', config.metrics.port ?? 9100)
+  : null;
+if (metricsServer) logger.info('metrics listening', { address: metricsServer.address() });
+
 // Hot reload: parse and validate the new zone first, swap only on success.
 for (const zoneConfig of zoneConfigs) {
   let timer: NodeJS.Timeout | null = null;
@@ -99,6 +107,7 @@ const shutdown = (): void => {
   udpServer.close();
   tcpServer.close();
   uiServer?.close();
+  metricsServer?.close();
   process.exit(0);
 };
 

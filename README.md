@@ -1,4 +1,4 @@
-# dns-from-scratch
+# DNS-STAN
 
 An authoritative DNS server written from scratch in TypeScript on Node.js built-ins. No DNS library is used for the wire format: the header, names (including compression), questions, resource records and EDNS OPT pseudo-records are all encoded and decoded by hand in `src/dns/`.
 
@@ -27,7 +27,7 @@ An MX lookup for `mail.example.test` — the answer, its EDNS extra record, rece
 
 ## Quick start
 
-Requires Node.js 22.6+ (Node runs the TypeScript directly via type stripping; this project was built on Node 26).
+Requires Node.js 22.18+ (Node runs the TypeScript directly via type stripping; this project was built on Node 26).
 
 ```powershell
 npm install        # optional: only for type checking / editor types
@@ -56,6 +56,8 @@ Open the web UI at <http://127.0.0.1:1054> to query the server interactively and
   "zones": [{ "origin": "example.test", "file": "zones/example.test.zone" }],
   "upstreams": [{ "address": "1.1.1.1", "port": 53 }],
   "recursionAllowedClients": [],
+  "cacheEntries": 512,
+  "metrics": { "enabled": false, "address": "127.0.0.1", "port": 9100 },
   "logLevel": "info"
 }
 ```
@@ -66,12 +68,39 @@ The forwarder queries the upstream over UDP first. A truncated reply tells a UDP
 
 The UI only accepts loopback `Host` names (`127.0.0.1`, `localhost`, `::1`) plus its own bind address. If you expose it on a LAN address or all interfaces (`0.0.0.0`), add the exact name clients use to `ui.allowedHosts` — this is what blocks DNS-rebinding attacks that would otherwise let a malicious website drive your local resolver.
 
+## Forwarding cache
+
+Each forwarder keeps up to 512 responses in memory. Set `cacheEntries` to 0 to disable storage or choose a capacity up to 4096. The cache uses least recently used eviction and checks expiry on access. Keys include the client packet except its ID, plus the transport and UDP budget. Authorization and local zone lookup always run first.
+
+A hit gets a fresh copy with the client's ID and each TTL reduced by elapsed whole seconds. The earliest expiry invalidates the entire reply. NXDOMAIN and NODATA require an authority SOA. Negative answers use the smaller of the SOA TTL and MINIMUM, following [RFC 2308 §5](https://www.rfc-editor.org/rfc/rfc2308.html#section-5). Truncated replies, transient errors, zero TTLs, EDNS options, requests over 512 bytes and replies over 4096 bytes bypass storage.
+
+## Monitoring
+
+Set `metrics.enabled` to `true` and restart. Check `curl http://127.0.0.1:9100/metrics`. Keep this unauthenticated listener private. A local Prometheus instance can use `prometheus --config.file=deploy/prometheus.yml` with the included scrape failure and SERVFAIL alerts.
+
+The counters use transport and the four-bit DNS header response code, never client addresses or query names. The cache gauge includes expired entries awaiting eviction. UDP requests rejected before parsing have a separate counter. These PromQL queries show request rate, cache hit ratio and p95 handler time in seconds.
+
+```promql
+sum by (transport) (rate(dns_queries_total[5m]))
+rate(dns_cache_hits_total[5m]) / (rate(dns_cache_hits_total[5m]) + rate(dns_cache_misses_total[5m]))
+histogram_quantile(0.95, sum by (le) (rate(dns_handler_duration_seconds_bucket[5m])))
+```
+
+## Docker
+
+```sh
+docker build -t dns-stan .
+docker run --rm --read-only --cap-drop=ALL -p 127.0.0.1:1053:1053/udp -p 127.0.0.1:1053:1053/tcp -p 127.0.0.1:9100:9100 dns-stan
+```
+
+The non-root image uses [the Docker configuration](deploy/dns.config.docker.json). It serves the example zone with forwarding and the UI disabled. DNS and metrics listen on all container interfaces, including the container network. The command publishes both services on host loopback only.
+
 ## Running on a VPS (Linux, systemd)
 
 Ready-to-copy files live in `deploy/`: `dns-from-scratch.service` and `dns.config.vps.json`.
 
 ```bash
-# 1. Node 22.6+ (24 LTS or newer recommended; type stripping must be on by default)
+# 1. Node 22.18+ (24 LTS or newer recommended; type stripping must be on by default)
 node --version
 
 # 2. Copy the project and create an unprivileged user
@@ -129,21 +158,60 @@ Zone files are watched and reloaded atomically: a new zone is parsed and validat
 
 ## Architecture
 
+```mermaid
+flowchart TD
+  Client[DNS client] --> UDP[UDP admission limits]
+  Client --> TCP[TCP framing]
+  UI[Playground] --> UDP
+  UI --> TCP
+  UDP --> Handler[Parse and route]
+  TCP --> Handler
+  Handler -->|Hosted zone| Zone[Authoritative lookup]
+  Handler -->|Other names| ACL{Recursion allowed and requested?}
+  ACL -->|No| Refused[REFUSED]
+  ACL -->|Yes| Cache{Forwarding cache}
+  Cache -->|Miss| Resolver[Validated upstream reply]
+  Resolver -->|Eligible reply| Cache
+  Cache -->|Hit| Age[Restore ID and age TTLs]
+  Zone --> Reply[Size limited response]
+  Refused --> Reply
+  Resolver --> Reply
+  Age --> Reply
+  Handler -.-> Metrics[Prometheus metrics]
+  Cache -.-> Metrics
+```
+
+
 ```text
 src/
   dns/       constants, bounds-checked Reader, compressing Writer, names,
              RDATA codecs, message parse/encode
   store/     Zone model + validation, authoritative lookup, zone-file parser, loader
   server/    UDP/TCP listeners, query handler, truncation-aware responder
-  resolver/  forwarding stub resolver
+  resolver/  forwarding stub resolver and bounded TTL cache
   index.ts   config, startup, hot reload, shutdown
 test/        unit, golden-fixture, e2e (Node's c-ares as an independent client), fuzz
 ```
 
+## Benchmarks
+
+Run `npm run bench` or `node bench/run.ts 50000` for a custom sample count. Each scenario warms up for 2,000 queries, then serially times complete in-process A queries through the UDP handler, including response checks. The cached scenario primes a loopback upstream. Timings exclude client sockets and UDP admission limits. RSS is the process size at the end of each scenario.
+
+[Example run](bench/results.json) on Windows x64, Node 26.14.0, Intel i5-9300H, 20,000 samples per row. Use repeated runs on comparable hardware for performance decisions.
+
+| Scenario | Queries/s | p50 µs | p95 µs | p99 µs | RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| Local A | 8,395 | 102.6 | 240 | 548.5 | 111.6 |
+| Local CNAME | 11,645 | 56.7 | 174.9 | 348.8 | 108.1 |
+| Local NXDOMAIN | 20,108 | 31.5 | 106.4 | 237 | 112.9 |
+| Forwarding cache hit | 67,737 | 9.6 | 24.4 | 61.5 | 112.4 |
+
 ## Tests
 
+[CI](.github/workflows/ci.yml) runs tests and type checks on Node 22.18, 24 and 26, uploads a Node 24 benchmark and checks the container and Prometheus configuration.
+
 ```powershell
-npm test           # node --test test/
+npm test           # node --test "test/*.test.ts"
 npm run typecheck  # tsc --noEmit
 ```
 
@@ -178,7 +246,6 @@ The server does not support DNSSEC or TSIG. Public UDP DNS still relies on sourc
 ## Limitations / next steps
 
 - No DNSSEC, TSIG, dynamic updates or zone transfers.
-- The forwarder does not cache upstream answers yet.
 - Names are handled as dot-joined ASCII labels (no escaped-label round-tripping).
 
 ## License
