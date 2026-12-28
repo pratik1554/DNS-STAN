@@ -36,7 +36,7 @@ jobs:
         run: |
           docker run -d --name dns-stan --read-only --cap-drop=ALL -p 127.0.0.1:1053:1053/udp -p 127.0.0.1:1053:1053/tcp -p 127.0.0.1:9100:9100 dns-stan
           trap 'docker logs dns-stan; docker rm -f dns-stan' EXIT
-          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:9100/metrics
+          curl --retry 10 --retry-connrefused --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:9100/metrics
           test "$(dig +short @127.0.0.1 -p 1053 www.example.test A)" = "127.0.0.1"
           test "$(dig +tcp +short @127.0.0.1 -p 1053 www.example.test A)" = "127.0.0.1"
           curl -fsS http://127.0.0.1:9100/metrics | grep -F 'dns_queries_total{transport="tcp"} 1'
