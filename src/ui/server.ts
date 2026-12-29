@@ -1,13 +1,14 @@
 import { randomBytes, randomInt } from 'node:crypto';
-import dgram from 'node:dgram';
 import http from 'node:http';
 import net from 'node:net';
-import { RR_TYPE, RR_TYPE_BY_NAME } from '../dns/constants.ts';
+import { LIMITS, RR_TYPE, RR_TYPE_BY_NAME } from '../dns/constants.ts';
+import { DnsError } from '../dns/errors.ts';
 import { encodeQuery, readHeader, readQuestion } from '../dns/message.ts';
 import { readName } from '../dns/name.ts';
 import { Reader } from '../dns/reader.ts';
 import { formatIPv4, formatIPv6, rrTypeName } from '../dns/rdata.ts';
 import { HTML } from './page.ts';
+import { exchangeDatagram } from '../server/datagram.ts';
 import type { DnsHandler } from '../server/handler.ts';
 import type { Logger } from '../util/log.ts';
 
@@ -59,7 +60,7 @@ function decodeRdataText(
   length: number,
 ): string {
   const end = start + length;
-  const sub = new Reader(message, start, end);
+  const sub = new Reader(message, start, end, LIMITS.HEADER);
   try {
     switch (type) {
       case RR_TYPE.A:
@@ -87,7 +88,7 @@ function decodeRdataText(
       case RR_TYPE.SRV:
         return [sub.u16(), sub.u16(), sub.u16(), readName(sub)].join(' ');
       case RR_TYPE.OPT:
-        return 'EDNS(0) · payload ' + cls + ' bytes';
+        return 'EDNS(' + ((ttl >>> 16) & 0xff) + ') · payload ' + cls + ' bytes';
       default:
         return message.subarray(start, end).toString('hex');
     }
@@ -109,13 +110,17 @@ export function parseDnsResponse(message: Buffer) {
     });
   }
 
-  const readSection = (count: number) => {
+  let rcode = header.rcode;
+  const readSection = (count: number, additional = false) => {
     const records = [];
     for (let i = 0; i < count; i++) {
       const name = readName(r);
       const type = r.u16();
       const cls = r.u16();
       const ttl = r.u32();
+      if (additional && type === RR_TYPE.OPT && name === '') {
+        rcode = header.rcode | ((ttl >>> 24) << 4);
+      }
       const length = r.u16();
       const start = r.pos;
       const text = decodeRdataText(message, type, cls, ttl, start, length);
@@ -125,9 +130,12 @@ export function parseDnsResponse(message: Buffer) {
     return records;
   };
 
+  const answers = readSection(header.ancount);
+  const authorities = readSection(header.nscount);
+  const additionals = readSection(header.arcount, true);
   return {
     id: header.id,
-    rcode: RCODE_NAMES[header.rcode] ?? String(header.rcode),
+    rcode: RCODE_NAMES[rcode] ?? String(rcode),
     flags: {
       qr: header.qr,
       aa: header.aa,
@@ -137,9 +145,9 @@ export function parseDnsResponse(message: Buffer) {
       opcode: header.opcode,
     },
     questions,
-    answers: readSection(header.ancount),
-    authorities: readSection(header.nscount),
-    additionals: readSection(header.arcount),
+    answers,
+    authorities,
+    additionals,
     size: message.length,
   };
 }
@@ -147,26 +155,6 @@ export function parseDnsResponse(message: Buffer) {
 // ---------------------------------------------------------------------------
 // DNS client used by the UI query tester (UDP + TCP, strict timeouts)
 // ---------------------------------------------------------------------------
-
-function queryUdp(address: string, port: number, message: Buffer): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const socket = dgram.createSocket('udp4');
-    let done = false;
-    const finish = (error: Error | null, value?: Buffer): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try { socket.close(); } catch { /* already closed */ }
-      if (error) reject(error); else resolve(value as Buffer);
-    };
-    const timer = setTimeout(() => finish(new Error('DNS query timed out after 2s')), 2000);
-    socket.once('message', (response) => finish(null, response));
-    socket.once('error', (error) => finish(error));
-    socket.connect(port, address, () => {
-      socket.send(message, (error) => { if (error) finish(error); });
-    });
-  });
-}
 
 function queryTcp(address: string, port: number, message: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -250,30 +238,46 @@ function sendJson(res: http.ServerResponse, status: number, value: unknown): voi
 
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks: Buffer[] = [];
+    let bytes = 0;
     let tooLarge = false;
     req.on('data', (chunk: Buffer) => {
       if (tooLarge) return; // stop buffering; the request is already rejected
-      body += chunk.toString('utf8');
-      if (body.length > BODY_LIMIT) {
+      bytes += chunk.length;
+      if (bytes > BODY_LIMIT) {
         tooLarge = true;
-        body = '';
+        chunks.length = 0;
         reject(new HttpError(413, 'request body too large'));
+        return;
       }
+      chunks.push(chunk);
     });
     req.on('end', () => {
-      if (!tooLarge) resolve(body);
+      if (!tooLarge) resolve(Buffer.concat(chunks, bytes).toString('utf8'));
     });
     req.on('error', reject);
   });
 }
 
+async function readQueryBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const text = await readBody(req);
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, 'Invalid JSON.');
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new HttpError(400, 'Send a JSON object.');
+  }
+  return value as Record<string, unknown>;
+}
+
 /**
- * A wildcard bind (0.0.0.0) is reachable locally through loopback. The UI
- * runs on the same machine as the DNS server, so query loopback instead of
- * connecting to the wildcard address itself.
+ * Query a wildcard DNS listener through the matching loopback address.
  */
 export function localQueryAddress(address: string): string {
+  if (address === '::') return '::1';
   return address === '0.0.0.0' || address === '' ? '127.0.0.1' : address;
 }
 
@@ -285,10 +289,10 @@ export function startUiServer(options: UiOptions): Promise<http.Server> {
   // 127.0.0.1, making Origin and Host agree. Only accept Host names this
   // server is actually meant to be reached by.
   const allowedHosts = new Set(['127.0.0.1', 'localhost', '::1']);
-  const bindHost = normalizeHostHeader(options.address);
+  const bindHost = normalizeHostHeader(net.isIP(options.address) === 6 ? '[' + options.address + ']' : options.address);
   if (bindHost && bindHost !== '0.0.0.0' && bindHost !== '::') allowedHosts.add(bindHost);
   for (const host of options.allowedHosts ?? []) {
-    const normalized = normalizeHostHeader(host);
+    const normalized = normalizeHostHeader(net.isIP(host) === 6 ? '[' + host + ']' : host);
     if (normalized) allowedHosts.add(normalized);
   }
   const wildcardBind =
@@ -398,19 +402,13 @@ export function startUiServer(options: UiOptions): Promise<http.Server> {
             }
           }
 
-          const body = JSON.parse(await readBody(req)) as {
-            name?: unknown;
-            type?: unknown;
-            transport?: unknown;
-            edns?: unknown;
-            rd?: unknown;
-          };
+          const body = await readQueryBody(req);
           const name = typeof body.name === 'string' ? body.name.trim() : '';
           const typeName = typeof body.type === 'string' ? body.type.toUpperCase() : 'A';
           const transport = body.transport === 'tcp' ? 'tcp' : 'udp';
           const edns = body.edns === true;
           const qtype = TYPE_BY_NAME[typeName];
-          if (name === '' || name.length > 253) {
+          if (name === '') {
             sendJson(res, 400, { error: 'Enter a valid domain name.' });
             return;
           }
@@ -418,16 +416,22 @@ export function startUiServer(options: UiOptions): Promise<http.Server> {
             sendJson(res, 400, { error: 'Unsupported record type: ' + typeName });
             return;
           }
-          const query = encodeQuery(name, qtype, {
-            id: randomInt(0, 0x10000),
-            rd: body.rd !== false,
-            opt: edns ? { payloadSize: 1232 } : undefined,
-          });
+          let query: Buffer;
+          try {
+            query = encodeQuery(name, qtype, {
+              id: randomInt(0, 0x10000),
+              rd: body.rd !== false,
+              opt: edns ? { payloadSize: LIMITS.OUR_UDP } : undefined,
+            });
+          } catch (error) {
+            if (!(error instanceof DnsError)) throw error;
+            throw new HttpError(400, 'Enter a valid domain name.');
+          }
           const target = localQueryAddress(options.dnsAddress);
           const responseBuffer =
             transport === 'tcp'
               ? await queryTcp(target, options.dnsPort, query)
-              : await queryUdp(target, options.dnsPort, query);
+              : await exchangeDatagram(target, options.dnsPort, query, 2000);
           const parsed = parseDnsResponse(responseBuffer);
           history.unshift({
             time: new Date().toISOString(),
@@ -444,12 +448,12 @@ export function startUiServer(options: UiOptions): Promise<http.Server> {
 
         sendJson(res, 404, { error: 'Not found: ' + path });
       } catch (error) {
-        const status = error instanceof HttpError ? error.status : 400;
+        const status = error instanceof HttpError ? error.status : 500;
         options.logger.warn('ui request failed', {
           error: error instanceof Error ? error.message : String(error),
         });
         if (!res.headersSent) {
-          sendJson(res, status, { error: error instanceof Error ? error.message : String(error) });
+          sendJson(res, status, { error: error instanceof HttpError ? error.message : 'Request failed.' });
         }
       }
     })();

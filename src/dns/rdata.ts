@@ -135,10 +135,14 @@ function writeCharacterStrings(w: Writer, strings: string[]): void {
       w.u8(0);
       continue;
     }
-    for (let offset = 0; offset < bytes.length; offset += 255) {
-      const chunk = bytes.subarray(offset, offset + 255);
+    for (let offset = 0; offset < bytes.length;) {
+      let end = Math.min(offset + 255, bytes.length);
+      // A continuation byte belongs to the character that began before end.
+      while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end -= 1;
+      const chunk = bytes.subarray(offset, end);
       w.u8(chunk.length);
       w.bytes(chunk);
+      offset = end;
     }
   }
 }

@@ -7,6 +7,8 @@ import { DnsHandler } from '../src/server/handler.ts';
 import { startUdpServer } from '../src/server/udp.ts';
 import { startTcpServer } from '../src/server/tcp.ts';
 import { loadZone } from '../src/store/loader.ts';
+import { lookup } from '../src/store/lookup.ts';
+import { parseZoneFile } from '../src/store/zonefile.ts';
 import { Zone } from '../src/store/zone.ts';
 import { encodeQuery, readHeader, readQuestion, readRecord } from '../src/dns/message.ts';
 import { Reader } from '../src/dns/reader.ts';
@@ -94,6 +96,26 @@ test('UDP answers an A record', async () => {
   assert.equal(answer.rdata.toString('hex'), '7f000001');
 });
 
+test('authoritative lookup refuses a name outside the supplied zone', () => {
+  const response = lookup(handler.zones[0], 'elsewhere.test', RR_TYPE.A);
+  assert.equal(response.rcode, RCODE.REFUSED);
+  assert.equal(response.aa, false);
+  assert.deepEqual(response.answers, []);
+});
+
+test('an EDNS response echoes the client DO bit', async () => {
+  const query = encodeQuery('www.example.test', RR_TYPE.A, { opt: { payloadSize: 1232, doFlag: true } });
+  const reader = new Reader(await udpQuery(query));
+  const header = readHeader(reader);
+  assert.equal(header.ancount, 1);
+  assert.equal(header.arcount, 1);
+  readQuestion(reader);
+  readRecord(reader);
+  const opt = readRecord(reader);
+  assert.equal(opt.type, RR_TYPE.OPT);
+  assert.equal((opt.ttl & 0x8000) !== 0, true);
+});
+
 test('UDP returns NXDOMAIN with SOA authority', async () => {
   const response = await udpQuery(encodeQuery('nope.example.test', RR_TYPE.A));
   const r = new Reader(response);
@@ -177,25 +199,47 @@ test('malformed query gets FORMERR', async () => {
   assert.equal(readHeader(new Reader(response)).rcode, RCODE.FORMERR);
 });
 
-test('a QNAME label containing a dot gets a well-formed SERVFAIL, not silence', async () => {
-  const header = Buffer.alloc(12);
-  header.writeUInt16BE(0x1234, 0);
-  header.writeUInt16BE(0x0100, 2);
-  header.writeUInt16BE(1, 4);
-  const qname = Buffer.concat([
-    Buffer.from([3]), Buffer.from('www'),
-    Buffer.from([7]), Buffer.from('exampl.'), // literal dot inside a label
-    Buffer.from([4]), Buffer.from('test'),
-    Buffer.from([0]),
-  ]);
-  const tail = Buffer.alloc(4);
-  tail.writeUInt16BE(RR_TYPE.A, 0);
-  tail.writeUInt16BE(1, 2);
-  const response = await handler.handle(Buffer.concat([header, qname, tail]), 'udp');
+test('escaped labels from a zone round-trip through authoritative questions and answers', async () => {
+  const parsed = parseZoneFile('a\\.b\\\\c IN A 192.0.2.40', 'example.test');
+  const zone = new Zone(parsed);
+  const escaped = new DnsHandler({ zones: [zone], logger });
+  const name = 'A\\.B\\\\C.Example.Test';
+  const query = encodeQuery(name, RR_TYPE.A);
+  const response = await escaped.handle(query, 'udp');
   assert.ok(response);
-  const parsed = readHeader(new Reader(response));
-  assert.equal(parsed.rcode, RCODE.SERVFAIL);
-  assert.equal(parsed.qdcount, 0);
+  const reader = new Reader(response);
+  const header = readHeader(reader);
+  assert.equal(header.rcode, RCODE.NOERROR);
+  assert.equal(header.ancount, 1);
+  assert.equal(readQuestion(reader).name, name);
+  assert.deepEqual(response.subarray(12, reader.pos), query.subarray(12));
+  assert.equal(readRecord(reader).name, 'a\\.b\\\\c.example.test');
+  const differentName = await escaped.handle(encodeQuery('a.b\\\\c.example.test', RR_TYPE.A), 'udp');
+  assert.ok(differentName);
+  assert.equal(readHeader(new Reader(differentName)).rcode, RCODE.NXDOMAIN);
+});
+
+test('an RRset beyond the DNS message limit returns a complete truncated response', async () => {
+  const name = 'large.example.test';
+  const records = Array.from({ length: 260 }, (_, i) => ({
+    name,
+    ttl: 300,
+    data: { kind: 'TXT' as const, strings: [String(i).padStart(3, '0') + 'x'.repeat(252)] },
+  }));
+  const zone = new Zone({ origin: 'example.test', records });
+  const large = new DnsHandler({ zones: [zone], logger });
+  for (const transport of ['udp', 'tcp'] as const) {
+    const query = encodeQuery(name, RR_TYPE.TXT, { opt: { payloadSize: 1232 } });
+    const response = await large.handle(query, transport);
+    assert.ok(response && response.length <= 1232);
+    const reader = new Reader(response);
+    const header = readHeader(reader);
+    assert.equal(header.rcode, RCODE.NOERROR);
+    assert.equal(header.tc, true);
+    assert.equal(header.ancount, 0);
+    assert.equal(header.arcount, 1);
+    assert.equal(readQuestion(reader).name, name);
+  }
 });
 
 test('non-query opcode gets NOTIMP', async () => {

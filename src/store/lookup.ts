@@ -40,9 +40,10 @@ function resolveNode(zone: Zone, name: string): ZoneRecord[] | 'ENT' | null {
 
   // Wildcard synthesis: closest encloser, then *.<encloser>.
   let encloser = parentName(name);
-  while (encloser !== zone.origin && !zone.hasName(encloser)) {
+  while (encloser && encloser !== zone.origin && !zone.hasName(encloser)) {
     encloser = parentName(encloser);
   }
+  if (!encloser) return null;
   const wildcard = zone.get(`*.${encloser}`);
   if (wildcard.length > 0) return wildcard.map((record) => ({ ...record, name: normalizeName(name) }));
   return null;
@@ -52,10 +53,13 @@ function resolveNode(zone: Zone, name: string): ZoneRecord[] | 'ENT' | null {
  * Authoritative lookup. Implements the rcode matrix:
  * NXDOMAIN, NODATA, CNAME chasing, wildcard, referral.
  *
- * REFUSED is decided one level up (does any zone claim the name at all).
+ * A direct caller can also ask this zone about a name it does not serve.
  */
 export function lookup(zone: Zone, qnameRaw: string, qtype: number): LookupResult {
   const qname = normalizeName(qnameRaw);
+  if (!isSubdomain(qname, zone.origin)) {
+    return { rcode: RCODE.REFUSED, aa: false, answers: [], authority: [], additional: [] };
+  }
 
   const delegation = zone.findDelegation(qname);
   if (delegation) return referral(zone, delegation);
@@ -74,10 +78,10 @@ export function lookup(zone: Zone, qnameRaw: string, qtype: number): LookupResul
     const cname = records.find((record) => record.data.kind === 'CNAME');
 
     if (cname && qtype !== RR_TYPE.CNAME && qtype !== RR_TYPE.ANY) {
-      answers.push({ ...cname, name: owner });
       if (depth >= LIMITS.MAX_CNAME_DEPTH) {
         return { rcode: RCODE.SERVFAIL, aa: true, answers, authority: [], additional: [] };
       }
+      answers.push({ ...cname, name: owner });
       const target = normalizeName(cname.data.kind === 'CNAME' ? cname.data.target : '');
       if (seen.has(target)) {
         return { rcode: RCODE.SERVFAIL, aa: true, answers, authority: [], additional: [] };

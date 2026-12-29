@@ -1,4 +1,5 @@
-import { isSubdomain, normalizeName, parentName } from '../dns/name.ts';
+import { LIMITS } from '../dns/constants.ts';
+import { isSubdomain, normalizeName, parentName, splitName } from '../dns/name.ts';
 import type { RRData } from '../dns/rdata.ts';
 
 export interface ZoneRecord {
@@ -12,6 +13,30 @@ export interface ZoneOptions {
   records: ZoneRecord[];
   /** Default TTL used for a synthesized SOA. */
   defaultTtl?: number;
+}
+
+function validateTtl(ttl: number, field: string): void {
+  if (!Number.isInteger(ttl) || ttl < 0 || ttl > LIMITS.MAX_TTL) {
+    throw new Error(field + ' out of range');
+  }
+}
+
+function validateRdata(data: RRData): void {
+  switch (data.kind) {
+    case 'CNAME':
+    case 'NS':
+    case 'SRV':
+      splitName(data.target);
+      break;
+    case 'MX':
+      splitName(data.exchange);
+      break;
+    case 'SOA':
+      splitName(data.mname);
+      splitName(data.rname);
+      validateTtl(data.minimum, 'SOA minimum');
+      break;
+  }
 }
 
 /**
@@ -40,6 +65,11 @@ export class Zone {
       if (!isSubdomain(name, this.origin)) {
         throw new Error(`record ${name} is outside zone ${this.origin}`);
       }
+      validateTtl(record.ttl, 'record TTL');
+      validateRdata(record.data);
+      if (record.data.kind === 'SOA' && name !== this.origin) {
+        throw new Error('SOA record must be at the zone apex');
+      }
       const list = this.records.get(name) ?? [];
       list.push({ ...record, name });
       this.records.set(name, list);
@@ -48,11 +78,15 @@ export class Zone {
     // Every zone needs an SOA at its apex. If the file omits one we synthesize
     // a valid default instead of refusing to serve the zone.
     const apex = this.records.get(this.origin) ?? [];
-    let soa = apex.find((record) => record.data.kind === 'SOA');
+    const soaRecords = apex.filter((record) => record.data.kind === 'SOA');
+    if (soaRecords.length > 1) throw new Error('multiple SOA records at the zone apex');
+    let soa = soaRecords[0];
     if (!soa) {
+      const ttl = options.defaultTtl ?? 300;
+      validateTtl(ttl, 'default TTL');
       soa = {
         name: this.origin,
-        ttl: options.defaultTtl ?? 300,
+        ttl,
         data: {
           kind: 'SOA',
           mname: `ns1.${this.origin}`,
@@ -61,9 +95,10 @@ export class Zone {
           refresh: 3600,
           retry: 600,
           expire: 86400,
-          minimum: options.defaultTtl ?? 300,
+          minimum: ttl,
         },
       };
+      validateRdata(soa.data);
       apex.push(soa);
       this.records.set(this.origin, apex);
     }

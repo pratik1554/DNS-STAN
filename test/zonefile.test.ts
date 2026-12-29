@@ -83,3 +83,29 @@ test('invalid addresses are rejected', () => {
   assert.throws(() => parseZoneFile('$ORIGIN example.test.\n@ IN A 999.1.1.1'), /invalid IPv4/);
   assert.throws(() => parseZoneFile('$ORIGIN example.test.\n@ IN AAAA not-an-ip'), /invalid IPv6/);
 });
+
+test('origin directives scope relative names without changing the zone apex', () => {
+  const parsed = parseZoneFile(
+    '@ IN A 192.0.2.1\n$ORIGIN sub.example.test.\nwww IN A 192.0.2.2\n$ORIGIN other.test.',
+    'Example.Test.',
+  );
+  const zone = new Zone(parsed);
+  assert.equal(zone.origin, 'example.test');
+  assert.equal(zone.get('example.test').some((record) => record.data.kind === 'A'), true);
+  assert.equal(zone.get('www.sub.example.test').length, 1);
+  const other = parseZoneFile('$ORIGIN other.test.\n@ IN A 192.0.2.1', 'example.test');
+  assert.throws(() => new Zone(other), /outside zone example.test/);
+});
+
+test('invalid TTLs, DNS names, and multiple apex SOAs are rejected at load time', () => {
+  assert.throws(() => parseZoneFile('$TTL 9999999w', 'example.test'), /TTL out of range/);
+  assert.throws(() => parseZoneFile('@ 4294967298 IN A 192.0.2.1', 'example.test'), /TTL out of range/);
+  assert.throws(() => parseZoneFile('@ SOA ns admin 1 3600 600 86400 2147483648', 'example.test'), /SOA minimum out of range/);
+  assert.throws(() => parseZoneFile('x'.repeat(64) + ' IN A 192.0.2.1', 'example.test'), /invalid label length/);
+  const tooLong = Array(4).fill('x'.repeat(63)).join('.');
+  assert.throws(() => parseZoneFile('@ IN NS ' + tooLong + '.', 'example.test'), /name too long/);
+
+  const soa = '@ SOA ns admin 1 3600 600 86400 300';
+  assert.throws(() => new Zone(parseZoneFile(soa + '\n' + soa, 'example.test')), /multiple SOA/);
+  assert.throws(() => new Zone(parseZoneFile('sub SOA ns admin 1 3600 600 86400 300', 'example.test')), /SOA record must be at the zone apex/);
+});

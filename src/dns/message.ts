@@ -1,5 +1,5 @@
 import { LIMITS, QCLASS, RCODE, RR_TYPE } from './constants.ts';
-import { DnsError, DropQuery } from './errors.ts';
+import { DnsError, DropQuery, MessageTooLargeError } from './errors.ts';
 import { readName } from './name.ts';
 import { Reader } from './reader.ts';
 import { rrTypeOf, writeRdata, type RRData } from './rdata.ts';
@@ -59,7 +59,7 @@ export interface RawRecord {
 export function readHeader(r: Reader): DnsHeader {
   const id = r.u16();
   const flags = r.u16();
-  return {
+  const header = {
     id,
     qr: ((flags >> 15) & 1) === 1,
     opcode: (flags >> 11) & 0xf,
@@ -74,6 +74,8 @@ export function readHeader(r: Reader): DnsHeader {
     nscount: r.u16(),
     arcount: r.u16(),
   };
+  r.minNameOffset = r.pos;
+  return header;
 }
 
 export function readQuestion(r: Reader): Question {
@@ -189,7 +191,7 @@ function writeOpt(w: Writer, opt: ResponseOpt, extRcode: number): void {
   w.bytes(options);
 }
 
-export function encodeResponse(spec: ResponseSpec): Buffer {
+export function encodeResponse(spec: ResponseSpec, limit: number = LIMITS.MAX_MESSAGE): Buffer {
   const answers = spec.answers ?? [];
   const authorities = spec.authorities ?? [];
   const additionals = spec.additionals ?? [];
@@ -198,7 +200,10 @@ export function encodeResponse(spec: ResponseSpec): Buffer {
   const rcode = spec.rcode ?? 0;
   const extRcode = (rcode >> 4) & 0xff;
 
-  const w = new Writer();
+  if (answers.length > 0xffff || authorities.length > 0xffff || additionals.length + Number(opt !== null) > 0xffff) {
+    throw new MessageTooLargeError();
+  }
+  const w = new Writer(limit);
   w.u16(spec.id);
   let flags = 1 << 15; // QR
   flags |= ((spec.opcode ?? 0) & 0xf) << 11;

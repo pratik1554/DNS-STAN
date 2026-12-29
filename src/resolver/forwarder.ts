@@ -1,10 +1,10 @@
 import { randomInt } from 'node:crypto';
-import dgram from 'node:dgram';
 import net from 'node:net';
 import { LIMITS, RR_TYPE } from '../dns/constants.ts';
 import { encodeQuery, parseQuery, readHeader, readQuestion, readRecord } from '../dns/message.ts';
 import { normalizeName } from '../dns/name.ts';
 import { Reader } from '../dns/reader.ts';
+import { exchangeDatagram } from '../server/datagram.ts';
 import type { Logger } from '../util/log.ts';
 
 export interface Upstream {
@@ -49,12 +49,12 @@ export class Forwarder {
       id,
       rd: true,
       cls: parsed.question.cls,
-      opt: { payloadSize: udpLimit ?? LIMITS.OUR_UDP },
+      opt: { payloadSize: udpLimit ?? LIMITS.OUR_UDP, doFlag: parsed.opt?.doFlag },
     });
 
     for (const upstream of this.upstreams) {
       const port = upstream.port ?? 53;
-      let response = await this.queryUdp(upstream.address, port, upstreamQuery);
+      let response = await exchangeDatagram(upstream.address, port, upstreamQuery, this.timeoutMs).catch(() => null);
       if (!response || !this.matches(response, id, parsed.question.name, parsed.question.type, parsed.question.cls)) {
         continue;
       }
@@ -102,34 +102,6 @@ export class Forwarder {
     } catch {
       return false;
     }
-  }
-
-  private queryUdp(address: string, port: number, message: Buffer): Promise<Buffer | null> {
-    return new Promise((resolve) => {
-      const socket = dgram.createSocket('udp4');
-      let done = false;
-      const finish = (value: Buffer | null): void => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        try {
-          socket.close();
-        } catch {
-          // already closed
-        }
-        resolve(value);
-      };
-      const timer = setTimeout(() => finish(null), this.timeoutMs);
-      socket.once('message', (response) => finish(response));
-      socket.once('error', () => finish(null));
-      // A connected UDP socket makes the OS drop datagrams from any address
-      // other than the upstream, preventing off-path response injection.
-      socket.connect(port, address, () => {
-        socket.send(message, (error) => {
-          if (error) finish(null);
-        });
-      });
-    });
   }
 
   private queryTcp(address: string, port: number, message: Buffer): Promise<Buffer | null> {
