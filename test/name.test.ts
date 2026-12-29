@@ -23,6 +23,17 @@ test('parentName drops the leftmost label', () => {
   assert.equal(parentName('test'), '');
 });
 
+test('escaped label separators remain distinct during lookup and compression', () => {
+  assert.equal(normalizeName('A\\046B.Example.Test.'), 'a\\.b.example.test');
+  assert.equal(isSubdomain('x\\.example.test', 'example.test'), false);
+  assert.equal(parentName('x\\.y.example.test'), 'example.test');
+  const writer = new Writer();
+  writer.writeName('x.y.example.test');
+  const offset = writer.len;
+  writer.writeName('x\\.y.example.test');
+  assert.equal(readName(new Reader(writer.toBuffer(), offset)), 'x\\.y.example.test');
+});
+
 test('names round-trip through the writer and reader', () => {
   const w = new Writer();
   w.writeName('www.Example.Test', false);

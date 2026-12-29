@@ -1,7 +1,16 @@
-import { RCODE, RR_TYPE } from '../dns/constants.ts';
+import { LIMITS, RCODE, RR_TYPE } from '../dns/constants.ts';
 import { readHeader, readQuestion, readRecord } from '../dns/message.ts';
 import { readName } from '../dns/name.ts';
 import { Reader } from '../dns/reader.ts';
+
+export const DEFAULT_CACHE_ENTRIES = 512;
+
+export function validateCacheEntries(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 4096) {
+    throw new RangeError('cacheEntries must be an integer from 0 to 4096');
+  }
+  return value;
+}
 
 interface Entry {
   wire: Buffer;
@@ -37,7 +46,7 @@ function inspect(wire: Buffer, inserted: number): Entry | null {
     offsets.push(offset);
     if (i < h.ancount && (rr.type === q.type || q.type === RR_TYPE.ANY)) hasAnswer = true;
     if (i >= h.ancount && i < additional && rr.type === RR_TYPE.SOA) {
-      const soa = new Reader(wire, start, r.pos);
+      const soa = new Reader(wire, start, r.pos, LIMITS.HEADER);
       readName(soa);
       readName(soa);
       if (soa.remaining !== 20) return null;
@@ -57,11 +66,8 @@ export class ResponseCache {
   hits = 0;
   misses = 0;
 
-  constructor(capacity = 512) {
-    if (!Number.isInteger(capacity) || capacity < 0 || capacity > 4096) {
-      throw new RangeError('cacheEntries must be an integer from 0 to 4096');
-    }
-    this.capacity = capacity;
+  constructor(capacity = DEFAULT_CACHE_ENTRIES) {
+    this.capacity = validateCacheEntries(capacity);
   }
 
   get size(): number { return this.entries.size; }

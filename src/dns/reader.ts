@@ -8,11 +8,13 @@ export class Reader {
   buf: Buffer;
   pos: number;
   end: number;
+  minNameOffset: number;
 
-  constructor(buf: Buffer, offset = 0, end = buf.length) {
+  constructor(buf: Buffer, offset = 0, end = buf.length, minNameOffset = 0) {
     this.buf = buf;
     this.pos = offset;
     this.end = end;
+    this.minNameOffset = minNameOffset;
   }
 
   get offset(): number {

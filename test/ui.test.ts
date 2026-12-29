@@ -5,7 +5,9 @@ import http from 'node:http';
 import net from 'node:net';
 import { DnsHandler } from '../src/server/handler.ts';
 import { startUdpServer } from '../src/server/udp.ts';
-import { startUiServer, localQueryAddress } from '../src/ui/server.ts';
+import { startUiServer, localQueryAddress, parseDnsResponse } from '../src/ui/server.ts';
+import { RCODE } from '../src/dns/constants.ts';
+import { encodeResponse } from '../src/dns/message.ts';
 import { loadZone } from '../src/store/loader.ts';
 import { createLogger } from '../src/util/log.ts';
 
@@ -66,9 +68,25 @@ function rawRequest(
 
 test('wildcard bind addresses are queried via loopback', () => {
   assert.equal(localQueryAddress('0.0.0.0'), '127.0.0.1');
+  assert.equal(localQueryAddress('::'), '::1');
   assert.equal(localQueryAddress(''), '127.0.0.1');
   assert.equal(localQueryAddress('127.0.0.1'), '127.0.0.1');
   assert.equal(localQueryAddress('192.0.2.10'), '192.0.2.10');
+});
+
+test('the UI decodes the extended response code and intact UTF-8 TXT strings', () => {
+  const badvers = encodeResponse({
+    id: 1, aa: false, rd: false, rcode: RCODE.BADVERS, opt: { payloadSize: 1232 },
+  });
+  assert.equal(parseDnsResponse(badvers).rcode, 'BADVERS');
+
+  const message = 'é'.repeat(200);
+  const txt = encodeResponse({
+    id: 2, aa: true, rd: false,
+    answers: [{ name: 'txt.example.test', ttl: 60, data: { kind: 'TXT', strings: [message] } }],
+  });
+  const decoded = parseDnsResponse(txt);
+  assert.equal(decoded.answers[0].data, JSON.stringify('é'.repeat(127)) + ' ' + JSON.stringify('é'.repeat(73)));
 });
 
 test('foreign Host headers are rejected (DNS-rebinding defence)', async () => {
@@ -183,6 +201,18 @@ test('query API rejects bad input', async () => {
     body: JSON.stringify({ name: '', type: 'NOPE', transport: 'udp' }),
   });
   assert.equal(res.status, 400);
+});
+
+test('query API gives clear errors for invalid JSON and non-object bodies', async () => {
+  for (const [body, error] of [['{', 'Invalid JSON.'], ['null', 'Send a JSON object.']]) {
+    const response = await rawRequest('localhost:' + uiPort, '/api/query', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+    });
+    assert.equal(response.status, 400);
+    assert.deepEqual(JSON.parse(response.body), { error });
+  }
 });
 
 test('query API rejects non-JSON content types (CSRF mitigation)', async () => {

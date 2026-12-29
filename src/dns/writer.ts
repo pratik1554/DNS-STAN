@@ -1,6 +1,6 @@
 import { LIMITS } from './constants.ts';
-import { DnsError } from './errors.ts';
-import { splitName } from './name.ts';
+import { MessageTooLargeError } from './errors.ts';
+import { formatName, splitName } from './name.ts';
 
 /**
  * Growable DNS message writer with name compression.
@@ -13,17 +13,22 @@ export class Writer {
   buf: Buffer;
   len: number;
   nameOffsets: Map<string, number>;
+  private readonly limit: number;
 
-  constructor(capacity = LIMITS.MAX_MESSAGE) {
-    this.buf = Buffer.alloc(capacity);
+  constructor(limit: number = LIMITS.MAX_MESSAGE) {
+    this.limit = Math.min(limit, LIMITS.MAX_MESSAGE);
+    this.buf = Buffer.alloc(Math.min(512, this.limit));
     this.len = 0;
     this.nameOffsets = new Map();
   }
 
   private ensure(n: number): void {
-    if (this.len + n > this.buf.length) {
-      throw new DnsError('message exceeds maximum DNS size');
-    }
+    const required = this.len + n;
+    if (required > this.limit) throw new MessageTooLargeError();
+    if (required <= this.buf.length) return;
+    const grown = Buffer.alloc(Math.min(this.limit, Math.max(required, this.buf.length * 2)));
+    this.buf.copy(grown, 0, 0, this.len);
+    this.buf = grown;
   }
 
   u8(value: number): void {
@@ -61,9 +66,6 @@ export class Writer {
    */
   writeName(name: string, compress = true): void {
     const labels = splitName(name);
-    let nameLength = 1;
-    for (const label of labels) nameLength += Buffer.byteLength(label, 'latin1') + 1;
-    if (nameLength > LIMITS.MAX_NAME) throw new DnsError('name too long');
 
     if (labels.length === 0) {
       this.u8(0);
@@ -71,7 +73,7 @@ export class Writer {
     }
 
     for (let i = 0; i < labels.length; i++) {
-      const suffix = labels.slice(i).join('.').toLowerCase();
+      const suffix = formatName(labels.slice(i));
       if (compress) {
         const offset = this.nameOffsets.get(suffix);
         if (offset !== undefined && offset < 0x4000) {
@@ -81,9 +83,6 @@ export class Writer {
       }
       if (this.len < 0x4000) this.nameOffsets.set(suffix, this.len);
       const label = Buffer.from(labels[i], 'latin1');
-      if (label.length === 0 || label.length > LIMITS.MAX_LABEL) {
-        throw new DnsError('invalid label length');
-      }
       this.u8(label.length);
       this.bytes(label);
     }

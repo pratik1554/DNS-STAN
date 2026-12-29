@@ -1,115 +1,98 @@
-import { startMetricsServer } from './server/metrics.ts';
-import { existsSync, readFileSync, watch } from 'node:fs';
+import { watch } from 'node:fs';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { resolve } from 'node:path';
-import { Forwarder, type Upstream } from './resolver/forwarder.ts';
+import { loadConfig } from './config.ts';
+import { Forwarder } from './resolver/forwarder.ts';
 import { DnsHandler } from './server/handler.ts';
+import { startMetricsServer } from './server/metrics.ts';
 import { startTcpServer } from './server/tcp.ts';
 import { startUdpServer } from './server/udp.ts';
-import { startUiServer } from './ui/server.ts';
 import { loadZone } from './store/loader.ts';
-import type { Zone } from './store/zone.ts';
-import { createLogger, type LogLevel } from './util/log.ts';
+import { startUiServer } from './ui/server.ts';
+import { createLogger } from './util/log.ts';
 
-interface ConfigZone {
-  origin: string;
-  file: string;
-}
-
-interface Config {
-  listen?: { address?: string; port?: number };
-  ui?: { address?: string; port?: number; enabled?: boolean; allowedHosts?: string[] };
-  zones?: ConfigZone[];
-  upstreams?: Upstream[];
-  cacheEntries?: number;
-  metrics?: { address?: string; port?: number; enabled?: boolean };
-  recursionAllowedClients?: string[];
-  logLevel?: LogLevel;
-}
-
-const configPath = resolve(process.argv[2] ?? 'dns.config.json');
-const config: Config = existsSync(configPath)
-  ? (JSON.parse(readFileSync(configPath, 'utf8')) as Config)
-  : {};
-
-const listen = {
-  address: config.listen?.address ?? '127.0.0.1',
-  port: config.listen?.port ?? 1053,
-};
-const zoneConfigs: ConfigZone[] = config.zones ?? [
-  { origin: 'example.test', file: 'zones/example.test.zone' },
-];
-const logger = createLogger(config.logLevel ?? 'info');
-
-let zones: Zone[] = zoneConfigs.map((zone) => loadZone(zone.origin, zone.file));
-const forwarder =
-  config.upstreams && config.upstreams.length > 0
+async function start(): Promise<void> {
+  const configArgument = process.argv[2];
+  const config = loadConfig(resolve(configArgument ?? 'dns.config.json'), configArgument === undefined);
+  const logger = createLogger(config.logLevel);
+  const listen = { ...config.listen };
+  // Both DNS transports and the UI must use the same family for a bind hostname.
+  if (!isIP(listen.address)) listen.address = (await lookup(listen.address)).address;
+  const zones = config.zones.map((zone) => loadZone(zone.origin, zone.file));
+  const forwarder = config.upstreams.length > 0
     ? new Forwarder({ upstreams: config.upstreams, cacheEntries: config.cacheEntries, logger })
     : undefined;
-const handler = new DnsHandler({
-  zones,
-  logger,
-  forwarder,
-  recursionAllowedClients: config.recursionAllowedClients,
-});
-
-const udpServer = await startUdpServer(handler, listen, logger);
-const tcpServer = await startTcpServer(handler, listen, logger);
-logger.info('dns server listening', { address: listen.address, port: listen.port, protocols: ['udp', 'tcp'] });
-
-const ui = {
-  address: config.ui?.address ?? '127.0.0.1',
-  port: config.ui?.port ?? 1054,
-  enabled: config.ui?.enabled ?? true,
-};
-const uiServer = ui.enabled
-  ? await startUiServer({
-      handler,
-      address: ui.address,
-      port: ui.port,
-      dnsAddress: listen.address,
-      dnsPort: listen.port,
-      logger,
-      allowedHosts: config.ui?.allowedHosts,
-    })
-  : null;
-if (uiServer) {
-  logger.info('dns ui listening', { address: ui.address, port: ui.port, url: `http://${ui.address}:${ui.port}` });
-}
-
-const metricsServer = config.metrics?.enabled
-  ? await startMetricsServer(handler, config.metrics.address ?? '127.0.0.1', config.metrics.port ?? 9100)
-  : null;
-if (metricsServer) logger.info('metrics listening', { address: metricsServer.address() });
-
-// Hot reload: parse and validate the new zone first, swap only on success.
-for (const zoneConfig of zoneConfigs) {
-  let timer: NodeJS.Timeout | null = null;
-  watch(zoneConfig.file, () => {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      try {
-        const reloaded = loadZone(zoneConfig.origin, zoneConfig.file);
-        zones = zones.map((zone) => (zone.origin === zoneConfig.origin ? reloaded : zone));
-        handler.zones = zones;
-        logger.info('zone reloaded', { origin: zoneConfig.origin });
-      } catch (error) {
-        logger.error('zone reload failed, keeping previous zone', {
-          origin: zoneConfig.origin,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }, 250);
+  const handler = new DnsHandler({
+    zones,
+    logger,
+    forwarder,
+    recursionAllowedClients: config.recursionAllowedClients,
   });
+
+  const udpServer = await startUdpServer(handler, listen, logger);
+  const tcpServer = await startTcpServer(handler, listen, logger);
+  logger.info('dns server listening', { ...listen, protocols: ['udp', 'tcp'] });
+
+  const uiServer = config.ui.enabled
+    ? await startUiServer({
+        handler,
+        address: config.ui.address,
+        port: config.ui.port,
+        dnsAddress: listen.address,
+        dnsPort: listen.port,
+        logger,
+        allowedHosts: config.ui.allowedHosts,
+      })
+    : null;
+  if (uiServer) {
+    const { address, port } = config.ui;
+    const host = isIP(address) === 6 ? '[' + address + ']' : address;
+    logger.info('dns ui listening', { address, port, url: 'http://' + host + ':' + port });
+  }
+
+  const metricsServer = config.metrics.enabled
+    ? await startMetricsServer(handler, config.metrics.address, config.metrics.port)
+    : null;
+  if (metricsServer) logger.info('metrics listening', { address: metricsServer.address() });
+
+  // Build and validate the replacement before updating the configured slot.
+  for (const [index, zone] of config.zones.entries()) {
+    let timer: NodeJS.Timeout | undefined;
+    const watcher = watch(zone.file, () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        try {
+          handler.zones[index] = loadZone(zone.origin, zone.file);
+          logger.info('zone reloaded', { origin: zone.origin });
+        } catch (error) {
+          logger.error('zone reload failed, keeping previous zone', {
+            origin: zone.origin,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }, 250);
+    });
+    watcher.on('error', (error) => logger.error('zone watcher failed', { file: zone.file, error: error.message }));
+  }
+
+  const shutdown = (): void => {
+    logger.info('shutting down');
+    udpServer.close();
+    tcpServer.close();
+    uiServer?.close();
+    metricsServer?.close();
+    process.exit(0);
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
-const shutdown = (): void => {
-  logger.info('shutting down');
-  udpServer.close();
-  tcpServer.close();
-  uiServer?.close();
-  metricsServer?.close();
-  process.exit(0);
-};
-
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+try {
+  await start();
+} catch (error) {
+  console.error('DNS-STAN startup failed: ' + (error instanceof Error ? error.message : String(error)));
+  // One listener can already be open if a later startup step failed.
+  process.exit(1);
+}

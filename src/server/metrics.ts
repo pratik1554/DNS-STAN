@@ -1,8 +1,31 @@
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
+import { LIMITS, RR_TYPE } from '../dns/constants.ts';
+import { readHeader, readQuestion, readRecord } from '../dns/message.ts';
+import { Reader } from '../dns/reader.ts';
 import type { DnsHandler, Transport } from './handler.ts';
 
 const bounds = [0.0001, 0.001, 0.01, 0.1, 1, 5, Infinity];
+
+function responseRcode(response: Buffer): number {
+  const low = response[3] & 0xf;
+  if (response.length < LIMITS.HEADER || response.readUInt16BE(10) === 0) return low;
+
+  // OPT carries the high eight bits. A malformed upstream reply must not break metrics.
+  try {
+    const reader = new Reader(response);
+    const header = readHeader(reader);
+    for (let i = 0; i < header.qdcount; i++) readQuestion(reader);
+    for (let i = 0; i < header.ancount + header.nscount; i++) readRecord(reader);
+    for (let i = 0; i < header.arcount; i++) {
+      const record = readRecord(reader);
+      if (record.type === RR_TYPE.OPT && !record.name) return low | ((record.ttl >>> 24) << 4);
+    }
+  } catch {
+    return low;
+  }
+  return low;
+}
 
 export class Metrics {
   udpRejected = 0;
@@ -13,7 +36,7 @@ export class Metrics {
 
   observe(transport: Transport, response: Buffer | null, seconds: number): void {
     this.counts[transport]++;
-    const code = response ? String(response[3] & 15) : 'dropped';
+    const code = response ? String(responseRcode(response)) : 'dropped';
     this.rcodes.set(code, (this.rcodes.get(code) ?? 0) + 1);
     this.seconds += seconds;
     bounds.forEach((bound, i) => {

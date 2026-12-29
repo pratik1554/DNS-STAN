@@ -1,4 +1,5 @@
-import { normalizeName } from '../dns/name.ts';
+import { LIMITS } from '../dns/constants.ts';
+import { isAbsoluteName, normalizeName } from '../dns/name.ts';
 import { parseIPv4, parseIPv6, type RRData } from '../dns/rdata.ts';
 import type { ZoneRecord } from './zone.ts';
 
@@ -14,8 +15,9 @@ export interface ParsedZone {
  */
 export function parseZoneFile(text: string, defaultOrigin = ''): ParsedZone {
   let origin = normalizeName(defaultOrigin);
+  let zoneOrigin = origin;
   let defaultTtl = 300;
-  let lastOwner = origin;
+  let lastOwner: string | undefined;
   const records: ZoneRecord[] = [];
 
   for (const rawLine of logicalLines(text)) {
@@ -27,6 +29,7 @@ export function parseZoneFile(text: string, defaultOrigin = ''): ParsedZone {
       if (directive === '$ORIGIN') {
         if (!tokens[1]) throw new Error('$ORIGIN requires a value');
         origin = absolutize(tokens[1], origin);
+        if (zoneOrigin === '' && records.length === 0) zoneOrigin = origin;
       } else if (directive === '$TTL') {
         defaultTtl = parseTtl(tokens[1]);
       } else if (directive === '$INCLUDE') {
@@ -40,7 +43,7 @@ export function parseZoneFile(text: string, defaultOrigin = ''): ParsedZone {
     let index = 0;
     let owner: string;
     if (leadingWhitespace) {
-      owner = lastOwner;
+      owner = lastOwner ?? origin;
     } else {
       owner = absolutize(tokens[index++], origin);
       lastOwner = owner;
@@ -72,40 +75,29 @@ export function parseZoneFile(text: string, defaultOrigin = ''): ParsedZone {
     records.push({ name: owner, ttl, data });
   }
 
-  return { origin, records };
+  return { origin: zoneOrigin, records };
 }
 
 function absolutize(name: string, origin: string): string {
   if (name === '@') return origin;
-  if (name.endsWith('.')) return normalizeName(name);
-  return normalizeName(origin === '' ? name : `${name}.${origin}`);
+  if (isAbsoluteName(name) || origin === '') return normalizeName(name);
+  return normalizeName(normalizeName(name) + '.' + origin);
 }
 
-function parseTtl(token: string): number {
-  const match = /^(\d+)([smhdw]?)$/i.exec(token);
+const TTL_UNITS: Record<string, number> = { '': 1, s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+
+function parseTtl(token: string | undefined): number {
+  const match = token === undefined ? null : /^(\d+)([smhdw]?)$/i.exec(token);
   if (!match) throw new Error(`invalid TTL ${token}`);
-  const value = Number(match[1]);
-  switch (match[2].toLowerCase()) {
-    case '':
-    case 's':
-      return value;
-    case 'm':
-      return value * 60;
-    case 'h':
-      return value * 3600;
-    case 'd':
-      return value * 86400;
-    case 'w':
-      return value * 604800;
-    default:
-      throw new Error(`invalid TTL ${token}`);
-  }
+  const ttl = Number(match[1]) * TTL_UNITS[match[2].toLowerCase()];
+  if (ttl > LIMITS.MAX_TTL) throw new Error(`TTL out of range: ${token}`);
+  return ttl;
 }
 
-function parseU32(token: string | undefined, field: string): number {
+function parseU32(token: string | undefined, field: string, maximum = 0xffffffff): number {
   if (token === undefined || !/^\d+$/.test(token)) throw new Error(`invalid ${field}`);
   const value = Number(token);
-  if (value > 0xffffffff) throw new Error(`${field} out of range`);
+  if (value > maximum) throw new Error(`${field} out of range`);
   return value;
 }
 
@@ -148,7 +140,7 @@ function parseRdata(type: string, tokens: string[], origin: string): RRData {
         refresh: parseU32(tokens[3], 'SOA refresh'),
         retry: parseU32(tokens[4], 'SOA retry'),
         expire: parseU32(tokens[5], 'SOA expire'),
-        minimum: parseU32(tokens[6], 'SOA minimum'),
+        minimum: parseU32(tokens[6], 'SOA minimum', LIMITS.MAX_TTL),
       };
     case 'SRV':
       return {
@@ -187,14 +179,11 @@ function logicalLines(text: string): string[] {
     let inQuote = false;
     for (let i = 0; i < line.length; i++) {
       const char = line[i];
-      if (inQuote) {
+      if (char === '\\' && i + 1 < line.length) {
+        cleaned += char + line[++i];
+      } else if (inQuote) {
         cleaned += char;
-        if (char === '\\' && i + 1 < line.length) {
-          cleaned += line[i + 1];
-          i += 1;
-        } else if (char === '"') {
-          inQuote = false;
-        }
+        if (char === '"') inQuote = false;
       } else if (char === '"') {
         inQuote = true;
         cleaned += char;
@@ -242,8 +231,9 @@ function tokenize(line: string): { tokens: string[]; leadingWhitespace: boolean 
       i += 1;
     } else {
       while (i < line.length && !/\s/.test(line[i])) {
-        token += line[i];
-        i += 1;
+        const char = line[i++];
+        token += char;
+        if (char === '\\' && i < line.length) token += line[i++];
       }
     }
     tokens.push(token);

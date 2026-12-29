@@ -1,22 +1,27 @@
+import { MessageTooLargeError } from '../dns/errors.ts';
 import { encodeResponse, type ResourceRecord, type ResponseSpec } from '../dns/message.ts';
+import { normalizeName } from '../dns/name.ts';
 import { rrTypeOf } from '../dns/rdata.ts';
 
-/** Group consecutive records that belong to the same RRset. */
+/** Keep all records of an RRset together even when the zone interleaves them. */
 function groupRRsets(records: ResourceRecord[]): ResourceRecord[][] {
-  const groups: ResourceRecord[][] = [];
+  const groups = new Map<string, ResourceRecord[]>();
   for (const record of records) {
-    const last = groups[groups.length - 1];
-    if (
-      last &&
-      last[0].name.toLowerCase() === record.name.toLowerCase() &&
-      rrTypeOf(last[0].data) === rrTypeOf(record.data)
-    ) {
-      last.push(record);
-    } else {
-      groups.push([record]);
-    }
+    const key = rrTypeOf(record.data) + ':' + normalizeName(record.name);
+    const group = groups.get(key);
+    if (group) group.push(record);
+    else groups.set(key, [record]);
   }
-  return groups;
+  return [...groups.values()];
+}
+
+function tryEncode(spec: ResponseSpec, limit: number): Buffer | undefined {
+  try {
+    return encodeResponse(spec, limit);
+  } catch (error) {
+    if (!(error instanceof MessageTooLargeError)) throw error;
+    return undefined;
+  }
 }
 
 /**
@@ -30,27 +35,35 @@ function groupRRsets(records: ResourceRecord[]): ResourceRecord[][] {
  * RRset without the TC bit telling it to retry over TCP.
  */
 export function encodeWithLimit(spec: ResponseSpec, limit: number): Buffer {
-  const full = encodeResponse({ ...spec, tc: false });
-  if (full.length <= limit) return full;
-
-  const withoutAdditionals = encodeResponse({ ...spec, tc: false, additionals: [] });
-  if (withoutAdditionals.length <= limit) return withoutAdditionals;
-
-  const groups = groupRRsets(spec.answers ?? []);
-  for (let keep = groups.length; keep >= 0; keep--) {
-    const answers = groups.slice(0, keep).flat();
-    const withAuthority = encodeResponse({ ...spec, tc: true, answers, additionals: [] });
-    if (withAuthority.length <= limit) return withAuthority;
-
-    const withoutAuthority = encodeResponse({
-      ...spec,
-      tc: true,
-      answers,
-      authorities: [],
-      additionals: [],
-    });
-    if (withoutAuthority.length <= limit) return withoutAuthority;
+  const full = tryEncode({ ...spec, tc: false }, limit);
+  if (full) return full;
+  if (spec.additionals?.length) {
+    const withoutAdditionals = tryEncode({ ...spec, tc: false, additionals: [] }, limit);
+    if (withoutAdditionals) return withoutAdditionals;
   }
 
-  return encodeResponse({ ...spec, tc: true, answers: [], authorities: [], additionals: [] });
+  const groups = groupRRsets(spec.answers ?? []);
+  const truncated = { ...spec, tc: true, additionals: [], authorities: [], answers: [] };
+  let best = encodeResponse(truncated, limit);
+  let kept = 0;
+  let left = 1;
+  let right = groups.length;
+  // Without the authority section, larger prefixes only add bytes.
+  while (left <= right) {
+    const count = Math.floor((left + right) / 2);
+    const candidate = tryEncode({ ...truncated, answers: groups.slice(0, count).flat() }, limit);
+    if (candidate) {
+      best = candidate;
+      kept = count;
+      left = count + 1;
+    } else {
+      right = count - 1;
+    }
+  }
+  if (!spec.authorities?.length) return best;
+  return tryEncode({
+    ...truncated,
+    answers: groups.slice(0, kept).flat(),
+    authorities: spec.authorities,
+  }, limit) ?? best;
 }

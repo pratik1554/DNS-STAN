@@ -100,7 +100,7 @@ export class DnsHandler {
       rd: header.rd,
       ra,
       question,
-      opt: opt ? { payloadSize: LIMITS.OUR_UDP } : null,
+      opt: opt ? { payloadSize: LIMITS.OUR_UDP, doFlag: opt.doFlag } : null,
     };
 
     const respond = (
@@ -153,22 +153,7 @@ export class DnsHandler {
         name: question.name,
         type: question.type,
       });
-      // The failure may be in echoing this question (a label containing a
-      // literal dot re-encodes to an empty label). Answer without it so the
-      // client still gets a well-formed SERVFAIL instead of silence.
-      try {
-        return encodeResponse({
-          id: header.id,
-          opcode: header.opcode,
-          aa: false,
-          rd: header.rd,
-          ra,
-          rcode: RCODE.SERVFAIL,
-          question: null,
-        });
-      } catch {
-        return null;
-      }
+      return respond(RCODE.SERVFAIL, false);
     } finally {
       this.logger.debug('query', {
         name: question.name,

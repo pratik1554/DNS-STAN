@@ -67,4 +67,5 @@ export const LIMITS = {
   DEFAULT_UDP: 512,
   OUR_UDP: 1232,
   MAX_MESSAGE: 65535,
+  MAX_TTL: 0x7fffffff,
 } as const;

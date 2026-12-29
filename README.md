@@ -62,7 +62,7 @@ Open the web UI at <http://127.0.0.1:1054> to query the server interactively and
 }
 ```
 
-All fields are optional. An out-of-zone query is forwarded only when `upstreams` are configured, the client requests recursion (`RD=1`), and its source address is allowed. Loopback clients are allowed by default. Use `recursionAllowedClients` to add exact IP addresses for trusted clients on a private network. Other clients receive `REFUSED` for out-of-zone queries and can still query local zones.
+All fields are optional. Upstream addresses must be IPv4 or IPv6 literals. An out-of-zone query is forwarded only when `upstreams` are configured, the client requests recursion (`RD=1`), and its source address is allowed. Loopback clients are allowed by default. Use `recursionAllowedClients` to add exact IP addresses for trusted clients on a private network. Other clients receive `REFUSED` for out-of-zone queries and can still query local zones.
 
 The forwarder queries the upstream over UDP first. A truncated reply tells a UDP client to retry over TCP. For a TCP client, the forwarder can retry the upstream over TCP to return the full answer. Replies use the client's original transaction ID.
 
@@ -154,7 +154,7 @@ www  IN AAAA 2001:db8::1
 alias IN CNAME www.example.test.
 ```
 
-Zone files are watched and reloaded atomically: a new zone is parsed and validated first, and only swapped in if it is valid.
+The configured zone origin sets the apex. A `$ORIGIN` directive inside the file sets the base for subsequent relative names. On reload, the server parses and validates the replacement before swapping it in.
 
 ## Architecture
 
@@ -219,7 +219,7 @@ The suite covers the codec, the full rcode matrix, EDNS, truncation, TCP, zone f
 
 ## Design notes
 
-- **Question echo is byte-exact in case**, but matching is ASCII case-insensitive.
+- **Question echo preserves label bytes and case**, including escaped dots and backslashes. Matching folds ASCII letters.
 - **Compression pointers must point backwards** and are limited to 128 jumps and 255 bytes of expanded name, which makes loops impossible by construction.
 - **A query with `QR=1` is dropped silently** to avoid response loops between servers.
 - **Negative answers carry the SOA** so resolvers can cache them correctly.
@@ -246,7 +246,7 @@ The server does not support DNSSEC or TSIG. Public UDP DNS still relies on sourc
 ## Limitations / next steps
 
 - No DNSSEC, TSIG, dynamic updates or zone transfers.
-- Names are handled as dot-joined ASCII labels (no escaped-label round-tripping).
+- Internationalized names must use their ASCII IDN labels. The zone file reader supports escaped label octets.
 
 ## License
 

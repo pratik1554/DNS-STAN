@@ -1,6 +1,7 @@
 import dgram from 'node:dgram';
 import type { DnsHandler } from './handler.ts';
 import type { Logger } from '../util/log.ts';
+import { datagramType } from './datagram.ts';
 
 const GLOBAL_RATE = 1000;
 const GLOBAL_BURST = 2000;
@@ -59,7 +60,7 @@ export function startUdpServer(
   logger: Logger,
 ): Promise<dgram.Socket> {
   return new Promise((resolve, reject) => {
-    const socket = dgram.createSocket('udp4');
+    const socket = dgram.createSocket(datagramType(options.address));
     const rateLimiter = new UdpRateLimiter();
     let inFlight = 0;
 

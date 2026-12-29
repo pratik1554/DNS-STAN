@@ -14,6 +14,13 @@ export class DnsError extends Error {
   }
 }
 
+export class MessageTooLargeError extends DnsError {
+  constructor() {
+    super('message exceeds maximum DNS size');
+    this.name = 'MessageTooLargeError';
+  }
+}
+
 /**
  * The datagram is a DNS response (QR=1), not a query. Silently drop it:
  * answering could create a response loop between two servers.
