@@ -240,7 +240,7 @@ export const HTML = `<!doctype html>
       <div class="ask-row">
         <div class="grow">
           <label class="field-label" for="q-name">Domain name</label>
-          <input type="text" id="q-name" value="www.example.test" spellcheck="false" autocomplete="off" placeholder="e.g. www.example.test">
+          <input type="text" id="q-name" spellcheck="false" autocomplete="off" placeholder="e.g. www.example.test">
         </div>
         <div>
           <label class="field-label" for="q-type">Record type</label>
@@ -262,7 +262,7 @@ export const HTML = `<!doctype html>
         <label class="option"><input type="checkbox" id="q-edns" checked> <span>Ask with EDNS</span> <span class="hint">(modern, optional)</span></label>
         <label class="option"><input type="checkbox" id="q-rd" checked> <span>Ask for recursion</span> <span class="hint">(a polite request)</span></label>
       </div>
-      <div class="presets-label">Or try a ready-made query</div>
+      <div class="presets-label" id="presets-label" hidden>Or try a ready-made query</div>
       <div class="presets" id="presets"></div>
       <div class="notice error" id="q-error" role="alert"></div>
     </section>
@@ -343,7 +343,7 @@ export const HTML = `<!doctype html>
     var html = '<div class="record-block"><h3>' + esc(title) + ' <span class="count">' + rows.length + '</span></h3>' +
       '<table><thead><tr><th>Name</th><th>Type</th><th>TTL</th><th>Data</th></tr></thead><tbody>';
     rows.forEach(function(r) {
-      html += '<tr><td class="mono">' + esc(r.name) + '</td><td><span class="type-chip">' + esc(r.type) + '</span></td><td class="mono">' + esc(r.ttl) + '</td><td class="mono">' + esc(r.data) + '</td></tr>';
+      html += '<tr><td class="mono">' + esc(r.name) + '</td><td><span class="type-chip">' + esc(r.type) + '</span></td><td class="mono">' + esc(r.ttl === null ? '—' : r.ttl) + '</td><td class="mono">' + esc(r.data) + '</td></tr>';
     });
     return html + '</tbody></table></div>';
   }
@@ -400,30 +400,32 @@ export const HTML = `<!doctype html>
     }).join('');
   }
 
-  var PRESETS = [
-    ['www.example.test', 'A'],
-    ['alias.example.test', 'A'],
-    ['mail.example.test', 'MX'],
-    ['text.example.test', 'TXT'],
-    ['example.test', 'SOA'],
-    ['_sip._tcp.example.test', 'SRV'],
-    ['nope.example.test', 'A'],
-    ['outside.example.org', 'A']
-  ];
+  function usePreset(record) {
+    document.getElementById('q-name').value = record.name;
+    document.getElementById('q-type').value = record.type;
+  }
 
-  var presetsEl = document.getElementById('presets');
-  PRESETS.forEach(function(preset) {
-    var button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'preset';
-    button.innerHTML = '<strong>' + esc(preset[0]) + '</strong><span class="type">' + esc(preset[1]) + '</span>';
-    button.addEventListener('click', function() {
-      document.getElementById('q-name').value = preset[0];
-      document.getElementById('q-type').value = preset[1];
-      runQuery();
+  function renderPresets(records) {
+    var presets = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SOA', 'SRV', 'NS'].map(function(type) {
+      var candidates = records.filter(function(record) { return record.type === type; });
+      return candidates.find(function(record) { return record.name.indexOf('www.') === 0; }) || candidates[0];
+    }).filter(Boolean);
+    var presetsEl = document.getElementById('presets');
+    presetsEl.replaceChildren();
+    document.getElementById('presets-label').hidden = presets.length === 0;
+    presets.forEach(function(record) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'preset';
+      button.innerHTML = '<strong>' + esc(record.name) + '</strong><span class="type">' + esc(record.type) + '</span>';
+      button.addEventListener('click', function() {
+        usePreset(record);
+        runQuery();
+      });
+      presetsEl.appendChild(button);
     });
-    presetsEl.appendChild(button);
-  });
+    return presets[0];
+  }
 
   async function loadHistory() {
     try {
@@ -495,7 +497,10 @@ export const HTML = `<!doctype html>
       });
       renderRecords('');
       loadHistory();
-      runQuery();
+      var firstPreset = renderPresets(allRecords);
+      var formName = document.getElementById('q-name');
+      if (!formName.value && firstPreset) usePreset(firstPreset);
+      if (formName.value) runQuery();
     } catch (error) {
       document.getElementById('status-dot').classList.add('bad');
       document.getElementById('status-text').textContent = 'Cannot reach the server';

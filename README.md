@@ -70,7 +70,7 @@ The UI only accepts loopback `Host` names (`127.0.0.1`, `localhost`, `::1`) plus
 
 ## Forwarding cache
 
-Each forwarder keeps up to 512 responses in memory. Set `cacheEntries` to 0 to disable storage or choose a capacity up to 4096. The cache uses least recently used eviction and checks expiry on access. Keys include the client packet except its ID, plus the transport and UDP budget. Authorization and local zone lookup always run first.
+Each forwarder keeps up to 512 responses in memory. Set `cacheEntries` to 0 to disable storage or choose a capacity up to 4096. The cache uses least recently used eviction and checks expiry on access. On a hit it ages the TTLs and clears the authoritative-answer flag. Keys include the client packet except its ID, plus the transport and UDP budget. Authorization and local zone lookup always run first.
 
 A hit gets a fresh copy with the client's ID and each TTL reduced by elapsed whole seconds. The earliest expiry invalidates the entire reply. NXDOMAIN and NODATA require an authority SOA. Negative answers use the smaller of the SOA TTL and MINIMUM, following [RFC 2308 §5](https://www.rfc-editor.org/rfc/rfc2308.html#section-5). Truncated replies, transient errors, zero TTLs, EDNS options, requests over 512 bytes and replies over 4096 bytes bypass storage.
 
@@ -139,7 +139,7 @@ Notes for this test deployment:
 
 - **Use port 53 instead of 1053** if you want standard DNS behavior: set `"port": 53` and uncomment `AmbientCapabilities=CAP_NET_BIND_SERVICE` in the unit (then `ufw allow 53`).
 - **Leave `upstreams` unset on public authoritative deployments.** If you use forwarding on a private network, restrict access at the network boundary as well as with `recursionAllowedClients`. A source IP allowlist relies on the network blocking spoofed traffic.
-- Zone files keep hot-reloading on Linux (`fs.watch`/inotify); no restart needed after edits.
+- Zone changes reload after edits and atomic file replacements. On shutdown, the server closes its watchers and gives accepted DNS queries up to five seconds to finish.
 
 ## Zone files
 

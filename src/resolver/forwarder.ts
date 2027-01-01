@@ -1,11 +1,11 @@
 import { ResponseCache } from './cache.ts';
 import { randomInt } from 'node:crypto';
-import net from 'node:net';
 import { LIMITS, RR_TYPE } from '../dns/constants.ts';
 import { encodeQuery, parseQuery, readHeader, readQuestion, readRecord } from '../dns/message.ts';
 import { normalizeName } from '../dns/name.ts';
 import { Reader } from '../dns/reader.ts';
 import { exchangeDatagram } from '../server/datagram.ts';
+import { exchangeTcp } from '../server/tcp-client.ts';
 import type { Logger } from '../util/log.ts';
 
 export interface Upstream {
@@ -53,14 +53,14 @@ export class Forwarder {
       ? String(udpLimit ?? 'tcp') + '/' + query.toString('base64', 2)
       : null;
     const hit = key && this.cache.get(key, parsed.header.id);
-    if (hit) return parsed.opt ? hit : stripOpt(hit);
+    if (hit) return hit;
 
     const id = randomInt(0, 0x10000);
     const upstreamQuery = encodeQuery(parsed.question.name, parsed.question.type, {
       id,
       rd: true,
       cls: parsed.question.cls,
-      opt: { payloadSize: udpLimit ?? LIMITS.OUR_UDP, doFlag: parsed.opt?.doFlag },
+      opt: parsed.opt ? { payloadSize: udpLimit ?? LIMITS.OUR_UDP, doFlag: parsed.opt.doFlag } : undefined,
     });
 
     for (const upstream of this.upstreams) {
@@ -72,7 +72,7 @@ export class Forwarder {
 
       // Pass truncation on to a UDP client. A TCP client can accept the full answer.
       if (udpLimit === undefined && readHeader(new Reader(response)).tc) {
-        const tcpResponse = await this.queryTcp(upstream.address, port, upstreamQuery);
+        const tcpResponse = await exchangeTcp(upstream.address, port, upstreamQuery, this.timeoutMs).catch(() => null);
         if (
           tcpResponse &&
           this.matches(tcpResponse, id, parsed.question.name, parsed.question.type, parsed.question.cls)
@@ -81,6 +81,7 @@ export class Forwarder {
         }
       }
 
+      if (!parsed.opt && !isLegacyResponse(response)) continue;
       const out = Buffer.from(response);
       out.writeUInt16BE(parsed.header.id, 0);
       // Advertise recursion from the client's perspective: we did the work by
@@ -90,7 +91,7 @@ export class Forwarder {
       out.writeUInt16BE(flags, 2);
 
       if (key && out.length <= (udpLimit ?? LIMITS.MAX_MESSAGE)) this.cache.put(key, out);
-      return parsed.opt ? out : stripOpt(out);
+      return out;
     }
 
     return null;
@@ -111,62 +112,23 @@ export class Forwarder {
       return false;
     }
   }
-
-  private queryTcp(address: string, port: number, message: Buffer): Promise<Buffer | null> {
-    return new Promise((resolve) => {
-      const socket = net.connect(port, address);
-      let done = false;
-      let buffer = Buffer.alloc(0);
-      const finish = (value: Buffer | null): void => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        socket.destroy();
-        resolve(value);
-      };
-      const timer = setTimeout(() => finish(null), this.timeoutMs);
-      socket.on('connect', () => {
-        const framed = Buffer.alloc(2 + message.length);
-        framed.writeUInt16BE(message.length, 0);
-        message.copy(framed, 2);
-        socket.write(framed);
-      });
-      socket.on('data', (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        if (buffer.length < 2) return;
-        const length = buffer.readUInt16BE(0);
-        if (buffer.length >= 2 + length) finish(buffer.subarray(2, 2 + length));
-      });
-      socket.on('error', () => finish(null));
-    });
-  }
 }
 
 /**
- * Remove a trailing OPT pseudo-record from a forwarded response when the
- * original client did not use EDNS (we always add OPT upstream).
+ * A legacy query never asks the upstream for EDNS. If an upstream sends an
+ * unsolicited OPT anyway, skip the reply rather than shift compression offsets.
  */
-function stripOpt(message: Buffer): Buffer {
+function isLegacyResponse(message: Buffer): boolean {
   try {
+    if (message.readUInt16BE(10) === 0) return true;
     const r = new Reader(message);
     const header = readHeader(r);
-    if (header.qdcount !== 1) return message;
     readQuestion(r);
-    for (let i = 0; i < header.ancount + header.nscount; i++) readRecord(r);
-    let optStart = -1;
-    for (let i = 0; i < header.arcount; i++) {
-      const start = r.pos;
-      const record = readRecord(r);
-      if (record.type === RR_TYPE.OPT) {
-        if (i !== header.arcount - 1) return message;
-        optStart = start;
-      }
+    for (let i = 0; i < header.ancount + header.nscount + header.arcount; i++) {
+      if (readRecord(r).type === RR_TYPE.OPT) return false;
     }
-    if (optStart === -1 || r.pos !== message.length) return message;
-    const out = Buffer.from(message.subarray(0, optStart));
-    out.writeUInt16BE(header.arcount - 1, 10);
-    return out;
+    return r.remaining === 0;
   } catch {
-    return message;
+    return false;
   }
 }

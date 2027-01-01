@@ -19,14 +19,16 @@ test('cache ages every regular TTL, preserves OPT, and expires at the shortest T
   cache.put('a', wire, 0);
   const reply = cache.get('a', 42, 3200)!;
   const reader = new Reader(reply);
-  assert.equal(readHeader(reader).id, 42);
+  const header = readHeader(reader);
+  assert.equal(header.id, 42);
+  assert.equal(header.aa, false);
   readQuestion(reader);
   assert.equal(readRecord(reader).ttl, 27);
   assert.equal(readRecord(reader).ttl, 7);
   assert.equal(readRecord(reader).ttl, 32768);
   reply.fill(0);
   assert.deepEqual(cache.get('a', 1, 3200), encodeResponse({
-    ...spec, answers: [{ ...spec.answers![0], ttl: 27 }], additionals: [{ ...spec.additionals![0], ttl: 7 }],
+    ...spec, aa: false, answers: [{ ...spec.answers![0], ttl: 27 }], additionals: [{ ...spec.additionals![0], ttl: 7 }],
   }));
   assert.equal(cache.get('a', 2, 10000), null);
   assert.equal(cache.size, 0);

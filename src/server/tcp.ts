@@ -9,6 +9,10 @@ const MAX_CONNECTIONS = 64;
 /** One DNS message can be 65535 bytes; allow a little pipelining headroom. */
 const MAX_BUFFER = 128 * 1024;
 
+export interface DnsTcpServer extends net.Server {
+  drainAndClose(): Promise<void>;
+}
+
 /**
  * DNS over TCP: each message is prefixed with a two-byte length. Connections
  * may carry several queries; framing is handled with a growing buffer.
@@ -17,16 +21,16 @@ export function startTcpServer(
   handler: DnsHandler,
   options: ListenOptions,
   logger: Logger,
-): Promise<net.Server> {
-  let connections = 0;
+): Promise<DnsTcpServer> {
+  const active = new Set<() => void>();
+  let shutdown: Promise<void> | undefined;
 
   return new Promise((resolve, reject) => {
-    const server = net.createServer((socket) => {
-      if (connections >= MAX_CONNECTIONS) {
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+      if (shutdown || active.size >= MAX_CONNECTIONS) {
         socket.destroy();
         return;
       }
-      connections += 1;
       socket.setTimeout(IDLE_TIMEOUT_MS, () => socket.destroy());
       // An absolute lifetime bounds slowloris connections that trickle a byte
       // just often enough to keep the idle timer alive.
@@ -36,6 +40,7 @@ export function startTcpServer(
       let buffer = Buffer.alloc(0);
       let processing = false;
       let waitingForDrain = false;
+      let closing = false;
 
       const hasCompleteMessage = (): boolean =>
         buffer.length >= 2 &&
@@ -73,10 +78,21 @@ export function startTcpServer(
           processing = false;
           // Only re-enter when a *complete* message is already buffered.
           // Re-draining an incomplete fragment here recursed without bound.
-          if (!waitingForDrain && hasCompleteMessage() && !socket.destroyed) void drain();
+          if (!waitingForDrain && !socket.destroyed) {
+            if (hasCompleteMessage()) void drain();
+            else if (closing && !socket.writableEnded) socket.end(() => socket.destroy());
+          }
         }
       };
 
+      const finishAndClose = (): void => {
+        if (closing) return;
+        closing = true;
+        socket.pause();
+        void drain();
+      };
+      active.add(finishAndClose);
+      socket.once('end', finishAndClose);
       socket.on('data', (chunk) => {
         buffer = Buffer.concat([buffer, chunk]);
         if (buffer.length > MAX_BUFFER) {
@@ -89,13 +105,13 @@ export function startTcpServer(
       socket.on('drain', () => {
         if (!waitingForDrain || socket.destroyed) return;
         waitingForDrain = false;
-        socket.resume();
+        if (!closing) socket.resume();
         void drain();
       });
       socket.on('error', () => socket.destroy());
       socket.on('close', () => {
         clearTimeout(lifetime);
-        connections -= 1;
+        active.delete(finishAndClose);
       });
     });
 
@@ -104,6 +120,13 @@ export function startTcpServer(
       reject(error);
     });
 
-    server.listen(options.port, options.address, () => resolve(server));
+    const drainAndClose = (): Promise<void> => {
+      shutdown ??= new Promise((done) => {
+        server.close(() => done());
+        for (const finish of active) finish();
+      });
+      return shutdown;
+    };
+    server.listen(options.port, options.address, () => resolve(Object.assign(server, { drainAndClose })));
   });
 }

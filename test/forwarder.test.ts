@@ -164,6 +164,28 @@ test('forwarded EDNS responses keep OPT when the client sent OPT', async () => {
   assert.equal(readHeader(new Reader(response)).arcount, 1);
 });
 
+test('forwarded requests only use EDNS upstream when the client used it', async () => {
+  const observed: number[] = [];
+  const observe = (message: Buffer): void => {
+    observed.push(readHeader(new Reader(message)).arcount);
+  };
+  upstream.on('message', observe);
+  try {
+    const forwarder = new Forwarder({ upstreams: [{ address: loopback, port: upstreamPort }], logger });
+    for (const payloadSize of [undefined, 1232]) {
+      const request = encodeQuery('www.example.test', RR_TYPE.A, {
+        opt: payloadSize === undefined ? undefined : { payloadSize },
+      });
+      const response = await forwarder.forward(request, payloadSize ?? 512);
+      assert.ok(response);
+      assert.equal(readHeader(new Reader(response)).arcount, payloadSize === undefined ? 0 : 1);
+    }
+    assert.deepEqual(observed, [0, 1]);
+  } finally {
+    upstream.off('message', observe);
+  }
+});
+
 test('no answer from upstream becomes SERVFAIL', async () => {
   const deadForwarder = new Forwarder({
     upstreams: [{ address: '127.0.0.1', port: 1 }], // nothing listens here

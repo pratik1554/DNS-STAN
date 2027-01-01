@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseZoneFile } from '../src/store/zonefile.ts';
 import { Zone } from '../src/store/zone.ts';
+import { writeRdata } from '../src/dns/rdata.ts';
+import { Writer } from '../src/dns/writer.ts';
 
 const sample = `
 $ORIGIN example.test.
@@ -82,6 +84,24 @@ test('unsupported record types are rejected', () => {
 test('invalid addresses are rejected', () => {
   assert.throws(() => parseZoneFile('$ORIGIN example.test.\n@ IN A 999.1.1.1'), /invalid IPv4/);
   assert.throws(() => parseZoneFile('$ORIGIN example.test.\n@ IN AAAA not-an-ip'), /invalid IPv6/);
+});
+
+test('fixed-size record types reject fields beyond their RDATA', () => {
+  assert.throws(() => parseZoneFile('@ A 192.0.2.1 garbage', 'example.test'), /extra fields for A/);
+  assert.throws(() => parseZoneFile('@ MX 10 mail garbage', 'example.test'), /extra fields for MX/);
+});
+
+test('TXT numeric escapes produce exact octets and quotation spans parenthesized lines', () => {
+  const text = '@ TXT ( "code\\255 and\nmore" "hello\\032world" )';
+  const { records } = parseZoneFile(text, 'example.test');
+  const writer = new Writer();
+  writeRdata(writer, records[0].data);
+  const first = Buffer.concat([Buffer.from('code'), Buffer.from([255]), Buffer.from(' and\nmore')]);
+  const second = Buffer.from('hello world');
+  assert.deepEqual(writer.toBuffer(), Buffer.concat([
+    Buffer.from([first.length]), first, Buffer.from([second.length]), second,
+  ]));
+  assert.throws(() => parseZoneFile('@ TXT "\\256"', 'example.test'), /invalid numeric TXT escape/);
 });
 
 test('origin directives scope relative names without changing the zone apex', () => {

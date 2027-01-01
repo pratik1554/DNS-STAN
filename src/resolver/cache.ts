@@ -82,6 +82,7 @@ export class ResponseCache {
         this.hits++;
         const out = Buffer.from(entry.wire);
         out.writeUInt16BE(id, 0);
+        out.writeUInt16BE(out.readUInt16BE(2) & ~0x0400, 2); // Cached data is non-authoritative.
         for (const offset of entry.offsets) out.writeUInt32BE(out.readUInt32BE(offset) - age, offset);
         return out;
       }

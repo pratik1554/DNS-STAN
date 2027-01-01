@@ -9,7 +9,7 @@ export type RRData =
   | { kind: 'CNAME'; target: string }
   | { kind: 'NS'; target: string }
   | { kind: 'MX'; preference: number; exchange: string }
-  | { kind: 'TXT'; strings: string[] }
+  | { kind: 'TXT'; strings: (string | Buffer)[] }
   | {
       kind: 'SOA';
       mname: string;
@@ -127,10 +127,10 @@ export function formatIPv6(buf: Buffer): string {
 // RDATA encoding
 // ---------------------------------------------------------------------------
 
-function writeCharacterStrings(w: Writer, strings: string[]): void {
+function writeCharacterStrings(w: Writer, strings: (string | Buffer)[]): void {
   const values = strings.length === 0 ? [''] : strings;
   for (const value of values) {
-    const bytes = Buffer.from(value, 'utf8');
+    const bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : value;
     if (bytes.length === 0) {
       w.u8(0);
       continue;
@@ -138,7 +138,9 @@ function writeCharacterStrings(w: Writer, strings: string[]): void {
     for (let offset = 0; offset < bytes.length;) {
       let end = Math.min(offset + 255, bytes.length);
       // A continuation byte belongs to the character that began before end.
-      while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end -= 1;
+      if (typeof value === 'string') {
+        while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end -= 1;
+      }
       const chunk = bytes.subarray(offset, end);
       w.u8(chunk.length);
       w.bytes(chunk);
@@ -200,7 +202,7 @@ export function formatRdata(data: RRData): string {
     case 'MX':
       return `${data.preference} ${data.exchange}`;
     case 'TXT':
-      return data.strings.map((value) => JSON.stringify(value)).join(' ');
+      return data.strings.map((value) => JSON.stringify(value.toString())).join(' ');
     case 'SOA':
       return `${data.mname} ${data.rname} ${data.serial} ${data.refresh} ${data.retry} ${data.expire} ${data.minimum}`;
     case 'SRV':

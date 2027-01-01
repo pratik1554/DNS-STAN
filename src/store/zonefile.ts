@@ -113,7 +113,38 @@ function requireToken(tokens: string[], index: number, field: string): string {
   return token;
 }
 
+const RDATA_FIELDS: Record<string, number> = { A: 1, AAAA: 1, CNAME: 1, NS: 1, MX: 2, SOA: 7, SRV: 4 };
+
+function parseTxt(token: string): string | Buffer {
+  let text = '';
+  const octets: Buffer[] = [];
+  for (let i = 0; i < token.length; i++) {
+    if (token[i] !== '\\') {
+      text += token[i];
+      continue;
+    }
+    i += 1;
+    if (i === token.length) throw new Error('incomplete TXT escape');
+    if (!/\d/.test(token[i])) {
+      text += token[i];
+      continue;
+    }
+    const digits = token.slice(i, i + 3);
+    const octet = Number(digits);
+    if (!/^\d{3}$/.test(digits) || octet > 255) throw new Error('invalid numeric TXT escape');
+    if (text) octets.push(Buffer.from(text, 'utf8'));
+    text = '';
+    octets.push(Buffer.from([octet]));
+    i += 2;
+  }
+  if (octets.length === 0) return text;
+  if (text) octets.push(Buffer.from(text, 'utf8'));
+  return Buffer.concat(octets);
+}
+
 function parseRdata(type: string, tokens: string[], origin: string): RRData {
+  const fields = RDATA_FIELDS[type];
+  if (fields !== undefined && tokens.length > fields) throw new Error('extra fields for ' + type + ' record');
   switch (type) {
     case 'A':
       return { kind: 'A', address: parseIpv4Text(requireToken(tokens, 0, 'address')) };
@@ -130,7 +161,7 @@ function parseRdata(type: string, tokens: string[], origin: string): RRData {
         exchange: absolutize(requireToken(tokens, 1, 'MX exchange'), origin),
       };
     case 'TXT':
-      return { kind: 'TXT', strings: tokens.length > 0 ? tokens : [''] };
+      return { kind: 'TXT', strings: tokens.length > 0 ? tokens.map(parseTxt) : [''] };
     case 'SOA':
       return {
         kind: 'SOA',
@@ -173,10 +204,11 @@ function logicalLines(text: string): string[] {
   const lines: string[] = [];
   let current = '';
   let depth = 0;
+  let inQuote = false;
 
   for (const line of text.split(/\r?\n/)) {
     let cleaned = '';
-    let inQuote = false;
+    const continuedQuote = inQuote;
     for (let i = 0; i < line.length; i++) {
       const char = line[i];
       if (char === '\\' && i + 1 < line.length) {
@@ -193,19 +225,22 @@ function logicalLines(text: string): string[] {
         depth += 1;
         cleaned += ' ';
       } else if (char === ')') {
-        depth = Math.max(0, depth - 1);
+        if (depth === 0) throw new Error('unexpected closing parenthesis in zone file');
+        depth -= 1;
         cleaned += ' ';
       } else {
         cleaned += char;
       }
     }
-    current += (current === '' ? '' : ' ') + cleaned;
+    current += (current === '' ? '' : continuedQuote ? '\n' : ' ') + cleaned;
     if (depth === 0) {
+      if (inQuote) throw new Error('unterminated quoted string in zone file');
       if (current.trim() !== '') lines.push(current);
       current = '';
     }
   }
-  if (current.trim() !== '') lines.push(current);
+  if (inQuote) throw new Error('unterminated quoted string in zone file');
+  if (depth !== 0) throw new Error('unterminated parenthesized record in zone file');
   return lines;
 }
 
@@ -221,7 +256,7 @@ function tokenize(line: string): { tokens: string[]; leadingWhitespace: boolean 
       i += 1;
       while (i < line.length && line[i] !== '"') {
         if (line[i] === '\\' && i + 1 < line.length) {
-          token += line[i + 1];
+          token += line[i] + line[i + 1];
           i += 2;
         } else {
           token += line[i];

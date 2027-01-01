@@ -9,6 +9,7 @@ import { Reader } from '../dns/reader.ts';
 import { formatIPv4, formatIPv6, rrTypeName } from '../dns/rdata.ts';
 import { HTML } from './page.ts';
 import { exchangeDatagram } from '../server/datagram.ts';
+import { exchangeTcp } from '../server/tcp-client.ts';
 import type { DnsHandler } from '../server/handler.ts';
 import type { Logger } from '../util/log.ts';
 
@@ -88,7 +89,7 @@ function decodeRdataText(
       case RR_TYPE.SRV:
         return [sub.u16(), sub.u16(), sub.u16(), readName(sub)].join(' ');
       case RR_TYPE.OPT:
-        return 'EDNS(' + ((ttl >>> 16) & 0xff) + ') · payload ' + cls + ' bytes';
+        return 'EDNS(' + ((ttl >>> 16) & 0xff) + ') · payload ' + cls + ' bytes · DO=' + Number((ttl & 0x8000) !== 0);
       default:
         return message.subarray(start, end).toString('hex');
     }
@@ -125,7 +126,7 @@ export function parseDnsResponse(message: Buffer) {
       const start = r.pos;
       const text = decodeRdataText(message, type, cls, ttl, start, length);
       r.skip(length);
-      records.push({ name, type: rrTypeName(type), ttl, data: text });
+      records.push({ name, type: rrTypeName(type), ttl: type === RR_TYPE.OPT ? null : ttl, data: text });
     }
     return records;
   };
@@ -150,39 +151,6 @@ export function parseDnsResponse(message: Buffer) {
     additionals,
     size: message.length,
   };
-}
-
-// ---------------------------------------------------------------------------
-// DNS client used by the UI query tester (UDP + TCP, strict timeouts)
-// ---------------------------------------------------------------------------
-
-function queryTcp(address: string, port: number, message: Buffer): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect(port, address);
-    let done = false;
-    let buffer = Buffer.alloc(0);
-    const finish = (error: Error | null, value?: Buffer): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      socket.destroy();
-      if (error) reject(error); else resolve(value as Buffer);
-    };
-    const timer = setTimeout(() => finish(new Error('DNS query timed out after 2s')), 2000);
-    socket.on('connect', () => {
-      const framed = Buffer.alloc(2 + message.length);
-      framed.writeUInt16BE(message.length, 0);
-      message.copy(framed, 2);
-      socket.write(framed);
-    });
-    socket.on('data', (chunk) => {
-      buffer = Buffer.concat([buffer, chunk]);
-      if (buffer.length >= 2 && buffer.length >= 2 + buffer.readUInt16BE(0)) {
-        finish(null, buffer.subarray(2, 2 + buffer.readUInt16BE(0)));
-      }
-    });
-    socket.on('error', (error) => finish(error));
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -368,7 +336,9 @@ export function startUiServer(options: UiOptions): Promise<http.Server> {
               name: record.name,
               ttl: record.ttl,
               type: record.data.kind,
-              data: record.data,
+              data: record.data.kind === 'TXT'
+                ? { ...record.data, strings: record.data.strings.map((part) => part.toString()) }
+                : record.data,
             })),
           })));
           return;
@@ -430,7 +400,7 @@ export function startUiServer(options: UiOptions): Promise<http.Server> {
           const target = localQueryAddress(options.dnsAddress);
           const responseBuffer =
             transport === 'tcp'
-              ? await queryTcp(target, options.dnsPort, query)
+              ? await exchangeTcp(target, options.dnsPort, query, 2000)
               : await exchangeDatagram(target, options.dnsPort, query, 2000);
           const parsed = parseDnsResponse(responseBuffer);
           history.unshift({

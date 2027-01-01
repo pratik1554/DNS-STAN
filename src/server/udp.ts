@@ -54,15 +54,33 @@ export interface ListenOptions {
   port: number;
 }
 
+export interface DnsUdpSocket extends dgram.Socket {
+  drainAndClose(): Promise<void>;
+}
+
 export function startUdpServer(
   handler: DnsHandler,
   options: ListenOptions,
   logger: Logger,
-): Promise<dgram.Socket> {
+): Promise<DnsUdpSocket> {
   return new Promise((resolve, reject) => {
     const socket = dgram.createSocket(datagramType(options.address));
     const rateLimiter = new UdpRateLimiter();
     let inFlight = 0;
+    let shutdown: Promise<void> | undefined;
+    let closeWhenIdle: (() => void) | undefined;
+
+    const finishQuery = (): void => {
+      inFlight -= 1;
+      if (inFlight === 0) closeWhenIdle?.();
+    };
+    const drainAndClose = (): Promise<void> => {
+      shutdown ??= new Promise((done) => {
+        closeWhenIdle = () => socket.close(done);
+        if (inFlight === 0) closeWhenIdle();
+      });
+      return shutdown;
+    };
 
     socket.on('error', (error) => {
       logger.error('udp server error', { error: error.message });
@@ -70,6 +88,7 @@ export function startUdpServer(
     });
 
     socket.on('message', (message, remote) => {
+      if (shutdown) return;
       if (inFlight >= MAX_IN_FLIGHT || !rateLimiter.allow(remote.address)) {
         handler.metrics.udpRejected++;
         return;
@@ -78,21 +97,23 @@ export function startUdpServer(
       void handler
         .handle(message, 'udp', remote.address)
         .then((response) => {
-          if (!response) return;
+          if (!response) {
+            finishQuery();
+            return;
+          }
           socket.send(response, remote.port, remote.address, (error) => {
             if (error) logger.warn('udp send failed', { error: error.message });
+            finishQuery();
           });
         })
         .catch((error: unknown) => {
           logger.error('udp handler failed', {
             error: error instanceof Error ? error.message : String(error),
           });
-        })
-        .finally(() => {
-          inFlight -= 1;
+          finishQuery();
         });
     });
 
-    socket.bind(options.port, options.address, () => resolve(socket));
+    socket.bind(options.port, options.address, () => resolve(Object.assign(socket, { drainAndClose })));
   });
 }

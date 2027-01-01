@@ -1,5 +1,5 @@
-import { watch } from 'node:fs';
 import { lookup } from 'node:dns/promises';
+import type { Server as HttpServer } from 'node:http';
 import { isIP } from 'node:net';
 import { resolve } from 'node:path';
 import { loadConfig } from './config.ts';
@@ -8,9 +8,19 @@ import { DnsHandler } from './server/handler.ts';
 import { startMetricsServer } from './server/metrics.ts';
 import { startTcpServer } from './server/tcp.ts';
 import { startUdpServer } from './server/udp.ts';
+import { watchZone } from './server/zone-watch.ts';
 import { loadZone } from './store/loader.ts';
 import { startUiServer } from './ui/server.ts';
 import { createLogger } from './util/log.ts';
+
+const SHUTDOWN_TIMEOUT_MS = 5000;
+
+function closeHttp(server: HttpServer | null): Promise<void> {
+  return new Promise((done) => {
+    if (server) server.close(() => done());
+    else done();
+  });
+}
 
 async function start(): Promise<void> {
   const configArgument = process.argv[2];
@@ -56,33 +66,31 @@ async function start(): Promise<void> {
     : null;
   if (metricsServer) logger.info('metrics listening', { address: metricsServer.address() });
 
-  // Build and validate the replacement before updating the configured slot.
-  for (const [index, zone] of config.zones.entries()) {
-    let timer: NodeJS.Timeout | undefined;
-    const watcher = watch(zone.file, () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        try {
-          handler.zones[index] = loadZone(zone.origin, zone.file);
-          logger.info('zone reloaded', { origin: zone.origin });
-        } catch (error) {
-          logger.error('zone reload failed, keeping previous zone', {
-            origin: zone.origin,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }, 250);
-    });
-    watcher.on('error', (error) => logger.error('zone watcher failed', { file: zone.file, error: error.message }));
-  }
+  const stopWatching = config.zones.map((zone, index) => watchZone(zone.file, zone.origin, (reloaded) => {
+    handler.zones[index] = reloaded;
+  }, logger));
 
+  let stopping = false;
   const shutdown = (): void => {
+    if (stopping) return;
+    stopping = true;
     logger.info('shutting down');
-    udpServer.close();
-    tcpServer.close();
-    uiServer?.close();
-    metricsServer?.close();
-    process.exit(0);
+    for (const stop of stopWatching) stop();
+    const deadline = setTimeout(() => {
+      logger.warn('shutdown deadline reached');
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    void Promise.all([
+      udpServer.drainAndClose(),
+      tcpServer.drainAndClose(),
+      closeHttp(uiServer),
+      closeHttp(metricsServer),
+    ]).then(() => {
+      clearTimeout(deadline);
+    }, (error: unknown) => {
+      logger.error('shutdown failed', { error: error instanceof Error ? error.message : String(error) });
+      process.exit(1);
+    });
   };
 
   process.on('SIGINT', shutdown);

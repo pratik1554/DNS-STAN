@@ -79,6 +79,7 @@ test('the UI decodes the extended response code and intact UTF-8 TXT strings', (
     id: 1, aa: false, rd: false, rcode: RCODE.BADVERS, opt: { payloadSize: 1232 },
   });
   assert.equal(parseDnsResponse(badvers).rcode, 'BADVERS');
+  assert.equal(parseDnsResponse(badvers).additionals[0].ttl, null);
 
   const message = 'é'.repeat(200);
   const txt = encodeResponse({
